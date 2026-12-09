@@ -23,7 +23,7 @@
 
 规则：
 1. **[P0E.1]** `try` 块只包**你预期会失败的那一行**；其余逻辑放 `else:` 或 try 之外（ruff TRY300 会提示 return 在 try 里）。
-2. **[P0E.2]** `except` 的类型必须**对应一个具体处理动作**。catch 完对什么异常都做同一件事 = 你在抑制，不是处理。
+2. **[P0E.2]** `except` 的类型必须**对应一个具体处理动作**。catch 完对什么异常都做同一件事 = 你在抑制，不是处理。确实什么都不做时，`except: pass` 改 `contextlib.suppress(具体类型)`（ruff SIM105）——它逼你写出类型。 <!-- digest: `except` 的类型必须对应一个具体处理动作；`except: pass` 改 `contextlib.suppress(具体类型)` -->
 3. **[P0E.3]** `except Exception` 只在五类场景合法，且**行尾必须注明属于哪类 + 理由**：
    - **旁路降级**：脱敏 / 统计 / 埋点等旁路失败不能拖垮主流程
    - **非关键增强**：缺了不影响结论的字段（usage 计数记 0）
@@ -35,9 +35,11 @@
      硬塞进去会让注释说谎（2026-09-16 织锦 C2 实测：20 个裸 noqa 里 4 个是这形态）。
      ⚠️ 这一类不是"宽 catch 随便用"的后门：能收窄成具体类型仍应收窄，本类只覆盖
      「外部边界、异常谱系开放、收窄会把重试变成崩」的情形。
-4. **[P0E.4]** **裸 `# noqa: BLE001` 不接受**（机械拦）。`# noqa: BLE001 — 批处理单元隔离，单条规则出错不影响其余` 这种才过。
+
+   lint 抑制注释算在「行尾注明」里：**裸 `# noqa: BLE001` 不接受**（机械拦），`# noqa: BLE001 — 批处理单元隔离，单条规则出错不影响其余` 这种才过。
+<!-- house-rules-retired: P0E.4 -->
 5. **[P0E.5]** `except` 里记日志用 `logger.exception`，不用 `logger.error`（后者丢 traceback；ruff TRY400）。
-6. **[P0E.6]** `except: pass` 改 `contextlib.suppress(具体类型)`（ruff SIM105）——它逼你写出类型。
+<!-- house-rules-retired: P0E.6 -->
 
 ## P0 · 兜底：故障不许伪装成成功
 
@@ -67,7 +69,7 @@
 
 规则：
 1. **[P2.1]** 基类 / Protocol / Factory 出现时必须有 **≥2 个真实实现**；否则写具体类，等第二个来了再抽。
-2. **[P2.2]** "以后可能扩展"不是理由；**第三次重复**才是抽的时机。
+2. **[P2.2]** "以后可能扩展"不是理由；**第三次重复**才是抽的时机。例外：门 / hook 判定所依赖的解析或度量（如 shell 分词、上下文 token 计数）不许出现第二份——import 共享的那份，口径不同就给它加开关；变异自证改共享模块，不为它留副本。两份平行实现会悄悄分叉，某道门就静默失效。 <!-- digest: "以后可能扩展"不是理由；门判定依赖的解析/度量不许有第二份，import 共享那份 -->
 3. **[P2.3]** 一次性需求不造 config 层 / 插件机制 / 注册表。
 4. **[P2.4]** 泛名黑名单：`data / result / info / tmp / manager / handler / util` 不带限定词不许用（要 `token_ids` / `decode_result` / `order_handler`）。 <!-- digest: 泛名黑名单：`data/result/info/tmp/manager/handler/util` 不带限定词不许用（要 `decode_result`） -->
 5. **[P2.5]** 对称对不混用：`start/stop` `begin/end` `open/close` `send/recv`（不出现 `start/finish`）。
@@ -98,7 +100,7 @@
    | P1, P2 | should-fix |
    | P3 | nice |
 
-5. **[R.5]** **AI 代码探测清单**（命中即按对应 P 条报）：整块逻辑一个 try / 对不会 None 的东西判空 / 一个实现的基类 / 复述代码的 docstring / "以防万一"的 default / 不合本仓惯例的通用样板。 <!-- digest: AI 代码探测，命中按对应 P 条报：整块一个 try / 不会 None 也判空 / 单实现基类 / 复述型 docstring / 以防万一 default / 非本仓惯例样板 -->
+<!-- house-rules-retired: R.5 -->
 6. **[R.6]** **Context matters**：孤立看错的改动，放进系统不变量里可能是对的。先读周边再下判。
 7. **[R.7]** **新门 / 新规则必须变异自证，否则它只是装饰**（2026-09-16 升进铁律）。
    **机制**：一道门"跑了、绿了"什么都不证明——永远返回绿的门也绿。唯一能证明它有判别力的，
