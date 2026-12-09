@@ -149,3 +149,28 @@
       def __init__(self, src):
   ```
 - Decision: accept by Colar — "接受 (Recommended)"
+
+## Revision 3 — 2026-12-09 (batch c6875cbbeb97da292fd62ff813f50748dabf194459761e2b4e7609ec995604a1)
+
+### rewrite P3.2
+
+- Before:
+  ```markdown
+  2. **[P3.2]** 该写的：非显然的决策（"用 X 不用 Y，因为实测 Z"）、坑（"2026-08-27 实证：…"）、约束（"顺序不能反，外键依赖"）。
+  ```
+- After:
+  ```markdown
+  2. **[P3.2]** 注释只写读代码看不出、改错会出事的东西：约束（"顺序不能反，外键依赖"）、坑（写触发条件和后果，不写哪天踩的）、非显然的取舍（"用 X 不用 Y：Y 并发写会丢行"）。不写来历和辩护：日期、谁拍板、决策 / 任务 / PR 编号、设计稿章节、"原来…现在改成…"，这些进 commit message 或 PR。判据：删掉这条注释，下一个改这段代码的人会不会改错？不会就删。 <!-- digest: 注释只写看不出的约束、坑和取舍；不写日期、谁拍板、决策/PR 编号、"原来…改成…"（进 commit/PR）；判据：删掉它，下个人会改错吗 -->
+  ```
+- Why: P3.2 decides what a comment should hold, and its dated-incident example invites this shape. Rewriting it keeps constraints, pitfalls and trade-offs, moves provenance to the commit or PR, and adds a deletion test, in one clause instead of a parallel rule. No existing clause forbids provenance in comments; P3.1 only bans restating the code.
+- Evidence: `colar-agents:l1:r1:r1-10` — `scripts/hooks/ai_attribution_guard.sh:8` — The header comment of a script going into the public colar-agents repo cites a private memory file name and details of an external PR (#6451, counts of leaked local/pushed commits). That material has not been through the repo's pre-push privacy scan.
+  ```
+  #   对外贡献只在 PR 正文写一句「Prepared with AI assistance.」，不点名 AI 工具；提交不带 Claude 共同作者行。
+  # 为什么进机械层（2026-11-04 实证）：规则原先只是文本，而 harness 默认的署名提示每个 session 都要求提交末尾加
+  #   Co-Authored-By: Claude …、PR 正文末尾加「🤖 Generated with [Claude Code](…)」。同一个 session 里 software-agent-sdk
+  #   有 4 个本地提交和 1 个已推送提交带上了该行、PR #6451 正文带上了页脚，事后手工清掉。文本规则敌不过每次都注入的
+  #   默认提示 → 按 SOUL Tool-Call Discipline「机械 → hook」。准入同 bash_pitfall_guard 规则 8 / 9 的例外：推到公开仓
+  #   就收不回，踩一次就够。
+  #
+  ```
+- Decision: accept by Colar — "接受 (Recommended)"
