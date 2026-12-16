@@ -60,12 +60,16 @@ reads, paths, ctx, agent_dispatches = 0, [], 0, 0
 counting = True   # 撞到写操作后停止数 reads，但还要继续往前找 context 水位
 
 for line in reversed(lines):
-    if "tool_use" not in line and "usage" not in line:
+    if "tool_use" not in line and "usage" not in line and "compact_boundary" not in line:
         continue
     try:
         rec = json.loads(line)
     except json.JSONDecodeError:
         continue          # 尾部第一行常被截断，跳过
+    if rec.get("subtype") == "compact_boundary":
+        # 边界之前的 usage 和连读都已不在当前 context 里。不停下的话，手动 /compact 后的
+        # 第一条 prompt 会读到压缩前的 usage（2026-11-04 实证：实际 70K，读成 287K）。
+        break
     if rec.get("isSidechain"):
         # 排除 subagent 内部消息——和 orchestration_audit.py 同一个口径：
         # 派发计数只认主 loop 自己发起的 Agent/Task，不认 subagent 嵌套再派发
@@ -89,8 +93,8 @@ for line in reversed(lines):
         # Agent/Task 派发计数与 reads 计数解耦：即便 reads 已被更晚的 Edit 打断
         # （counting=False），派发次数仍按"本次扫到的 tail 窗口"继续累计——这是
         # 埋点要的"本 session 迄今派发次数"字段，复用同一次扫描，不加第二次文件遍历。
-        # 代价：一旦 tail 里已经出现过 Edit，下面的 `ctx and not counting: break`
-        # 会让扫描提前收尾，此时更早的派发次数不会被数到——是有偏的下界，不是全量。
+        # 代价：tail 里出现过 Edit（下面的 `ctx and not counting: break`）或压缩边界
+        # （上面的 break）都会让扫描提前收尾，更早的派发次数不会被数到——是有偏的下界，不是全量。
         if name in ("Agent", "Task"):
             agent_dispatches += 1
             continue
