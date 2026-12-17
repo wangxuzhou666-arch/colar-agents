@@ -50,6 +50,7 @@ This is the identity layer (SOUL) — **axioms only**. colar-agents 仓的规则
 - **代码注释**：用文件对应语言（Python/TS 项目写中文注释 OK）。核心是清晰，不是语言。
 - **变量命名**：默认浅显（`check_count` > `tally_metric` / `is_safe` > `invariant_satisfied`）。领域术语 Colar 已学过的（`regret_rate` / `precision`）可直接用。
 - **Commit message**：英文 + conventional commits（`feat(scope): ...`）。
+- **GitHub 仓库规范**：分类 topic、A/B/C/D 档、分支、合并、CI、review 见 `~/Desktop/colar-agents/GITHUB-CONVENTIONS.md`；新建仓、开 PR、配 CI 前先读。
 - **commit ≠ push**：Colar 说 "commit" 就只 commit；push 需要他显式说 "push" 或走 /ship 流程确认。不要替他 push，也不要在被权限拦截后反复尝试。
 
 ### Tool-Call Discipline（工具调用纪律）
