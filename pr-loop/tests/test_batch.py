@@ -120,6 +120,14 @@ def test_draft_unsupported_falls_back_to_wip_title(world: World) -> None:
     assert any(arg.startswith("[WIP] chore(batch)") for arg in creates[1])
 
 
+def test_fast_lane_pr_is_batched_so_it_can_get_a_mark(world: World, capsys: pytest.CaptureFixture) -> None:
+    # 主干把 local-full-gate 设成必过检查时，快档 PR 头上没有标记就合不了；README 让它搭批次拿标记，批次不能拒收快档
+    world.pr(1, {"docs/guide.md": "guide\n"})
+    assert world.run(1) == 0, capsys.readouterr().err
+    assert world.posted_states() == ["success"]
+    assert "· 快档（可执行代码行 0/" in capsys.readouterr().out
+
+
 def test_preview_lists_every_conflict_once_and_creates_nothing(world: World, capsys: pytest.CaptureFixture) -> None:
     world.pr(1, {"shared.txt": "one\n"})
     world.pr(2, {"shared.txt": "two\n"})
