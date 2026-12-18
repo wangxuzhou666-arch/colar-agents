@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pr-loop.json",
+  "description": "PR loop 起步包的每仓配置。脚本（pr_loop_config.py）按同一套规则校验；认不出的字段直接报错。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "test_roots", "docs_dirs", "full_gate", "required_gates"],
+  "properties": {
+    "$schema": {"type": "string"},
+    "version": {"const": 1},
+    "main_branch": {
+      "type": "string", "minLength": 1, "default": "main",
+      "description": "主干分支名。分档的 base 缺省取 HEAD 与 origin/<main_branch> 的合并基；批次从 origin/<main_branch> 切。"
+    },
+    "test_roots": {
+      "type": "object",
+      "description": "测试根（相对仓根的目录）→ 该根的测试文件命名（fnmatch，区分大小写，匹配文件名）。只有测试根下、文件名符合命名的文件算测试，进快档白名单；测试根下其余文件（辅助模块、配置、夹具、__init__.py、conftest.py）都不算。空数组 = 这个根只放夹具，一个都不认。",
+      "additionalProperties": {"type": "array", "items": {"type": "string", "minLength": 1}}
+    },
+    "docs_dirs": {
+      "type": "array", "items": {"type": "string", "minLength": 1},
+      "description": "文档目录（相对仓根）。目录下后缀不是代码的文件算文档；文档目录以外只认文件名恰为 README / README.md / README.txt / README.rst 的文件。"
+    },
+    "high_risk_code_lines": {
+      "type": "integer", "minimum": 1, "default": 1500,
+      "description": "可执行代码（后缀在 code_suffixes 里的文件，不含测试）的增删行超过它就是高风险档。"
+    },
+    "code_suffixes": {
+      "type": "array", "items": {"type": "string", "pattern": "^\\.[^/]+$"},
+      "description": "算可执行代码的文件后缀（不分大小写）。缺省是常见语言的一份清单（见 pr_loop_config.py 的 DEFAULT_CODE_SUFFIXES）；给了就整份替换。"
+    },
+    "full_gate": {
+      "type": "object", "additionalProperties": false, "required": ["command", "results"],
+      "properties": {
+        "command": {"type": "string", "minLength": 1, "description": "全量门命令，在仓根用 bash -c 跑。环境里有 PR_LOOP_SHA 与 PR_LOOP_RESULTS。"},
+        "results": {"type": "string", "minLength": 1, "description": "全量门写出的结果 JSON（相对仓根），格式见 gate_status.py 头注。"}
+      }
+    },
+    "area_gate_command": {
+      "type": ["string", "null"],
+      "description": "板块门命令：每个 PR 只跑它碰到的板块。没有就写 null，标准档 PR 进批前只靠审稿。"
+    },
+    "batch_post_merge_command": {
+      "type": ["string", "null"],
+      "description": "批次每合进一个 PR 就在批次工作树里 bash -c 跑一次（环境里有 PR_LOOP_PR、PR_LOOP_SHA、PR_LOOP_BRANCH）。merge-tree 预演只看得到文本冲突：两个 PR 文本上不冲突、合到一起才红（例如一个带进来的检查把另一个的内容判红），只有合完跑一遍才抓得到。红了就停在那个 PR，不合后面的。建议填板块门或提交前快查；没有就写 null。"
+    },
+    "batch_pre_commands": {
+      "type": "array", "items": {"type": "string", "minLength": 1}, "default": [],
+      "description": "批次在全量门之前按顺序跑的命令（批次工作树里 bash -c）：运行时预检、受保护文件改动后刷新记录、提交范围预检之类。任一条非 0 就不跑全量门。"
+    },
+    "required_gates": {
+      "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true,
+      "description": "必过门：全量门结果里必须各有一行，缺一行就发 failure。"
+    },
+    "known_red": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "default": "pr-loop-known-red.json", "description": "已知红名单（相对仓根）。文件不存在等于空名单。"},
+        "max_days": {"type": "integer", "minimum": 1, "default": 30, "description": "每条已知红从登记 / 续期到到期最多几天。"}
+      }
+    }
+  }
+}

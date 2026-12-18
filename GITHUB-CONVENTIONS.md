@@ -48,6 +48,7 @@
 - 一人开发：GitHub 不允许批准自己的 PR，所以 ruleset 里批准数是 0，review 靠流程保证。
 - **合并前跑 `/code-review`**，发现用 house-rules 记账（`/house-rules:review`），反复出现的问题沉淀成 `CODING-STYLE.md` 规则（`/house-rules:maintain`）。
 - PR 正文写三件事：改了什么、为什么、怎么验证的。
+- 一个改动从开工到上线的完整流程（六段、每个节点的规则、怎么自我改进）在 [`PR-LOOP.md`](PR-LOOP.md)；本节只是其中「审稿」和「合并」两处的要点。
 - CI 红了不合。管理员绕过（B 档直推 main）只用于急修，提交信息里写明原因。
 
 ## 6. 依赖更新
@@ -73,5 +74,5 @@
 
 ## 9. 已知缺口
 
-- A 档产品仓的门禁目前只在本机脚本里，GitHub 上没有必过检查；把快速门搬到 GitHub Actions 要单独排期。
+- A 档产品仓的门禁目前只在本机脚本里，GitHub 上没有必过检查。补法是本机全量门跑完发 commit status、ruleset 把它设成必过（`github_repo_rules.py tierA --local-checks`，见 `PR-LOOP.md` 第 5 节），先发标记、确认每个 PR 都带上之后再开必过；要不要另外在 GitHub Actions 上跑一个快速门，之后再定。
 - 本仓（colar-agents）的 CI 只有带 `paths` 过滤的 agent 校验，不能设成必过检查；在补上每个 PR 都跑的检查之前，按 C 档执行。
