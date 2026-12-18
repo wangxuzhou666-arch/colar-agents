@@ -38,7 +38,7 @@ bash <起步包所在克隆>/pr-loop/install.sh <目标仓路径>
 
 ## 三档怎么合
 
-先定档：`python3 scripts/pr-loop/pr_lane.py`（开发中途加 `--dirty`）。脚本退出码非 0 或输出读不懂，一律按标准档走。
+先定档：`python3 scripts/pr-loop/pr_lane.py`（开发中途加 `--dirty`）。脚本退出码非 0 或输出读不懂，一律按标准档走。本地的分档器跟 origin 主干上的不一样（PR 改了 `pr_lane.py`）时，脚本自动改用主干那份判，PR 给不了自己降档。
 
 | 档位 | 什么算 | 怎么合 |
 |---|---|---|
@@ -52,7 +52,7 @@ bash <起步包所在克隆>/pr-loop/install.sh <目标仓路径>
 python3 scripts/pr-loop/batch.py 12 15 18
 ```
 
-脚本依次：核对每个 PR 的头、分档（高风险档拒收；分档规则取 `origin/<主干>` 上的配置，PR 改配置管不到判它自己的这一批）→ 用 `git merge-tree` 把整批预演一遍，冲突一次列全，有冲突就不建分支 → 从主干切 `batch/<日期>-<序号>`，在独立工作树里逐个合 → 每合进一个 PR 跑一次 `batch_post_merge_command` → 推送、开草稿 PR → 跑 `batch_pre_commands` 和全量门 → 发 `local-full-gate`、打印摘要。合不合由仓主看摘要决定。
+脚本依次：核对每个 PR 的头、分档（高风险档拒收；配置和分档器代码都取 `origin/<主干>` 上那份，PR 改配置、改分档器都管不到判它自己的这一批）→ 用 `git merge-tree` 把整批预演一遍，冲突一次列全，有冲突就不建分支 → 从主干切 `batch/<日期>-<序号>`，在独立工作树里逐个合 → 每合进一个 PR 跑一次 `batch_post_merge_command` → 推送、开草稿 PR → 跑 `batch_pre_commands` 和全量门 → 发 `local-full-gate`、打印摘要。合不合由仓主看摘要决定。
 
 **为什么每合一个就跑一次检查**：预演只看得到文本冲突。两个 PR 文本上不冲突、合到一起才红（例如 A 带进来的文档检查把 B 的措辞判红），只有合完跑一遍才抓得到；红了脚本停在那个 PR，不合后面的。
 

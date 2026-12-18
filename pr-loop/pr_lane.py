@@ -33,6 +33,13 @@
     暂存后又在工作区改回去的文件，下一次 commit 照样会带上。未跟踪的、指向目录的符号链接不算（有的工具这样挂依赖
     目录；真提交进去，缺省范围会把它认成符号链接）。未跟踪的 .env* 不读内容，只记路径。
 
+分档器取主干那份
+  origin/<main_branch> 上装了起步包（scripts/pr-loop/ 下有 pr_lane.py 与 pr_loop_config.py）、而正在跑的这两份
+  跟它逐字节不一样时，不用本地这份算：把主干那两份写进临时目录，原样带着参数重跑，转述它的输出和退出码，
+  stderr 多一行说明。否则改了分档器的 PR 就由改过的分档器判它自己（把快档条件放宽，给自己判快档）。
+  配置仍按 --config / 仓根的 pr-loop.json 读：改配置的 PR 碰到 pr-loop.json 本身就落标准档。
+  主干上还没装（装起步包的那个 PR）就用本地这份。
+
 只能往上调
   --raise standard|high 必须带 --reason，低于算出的档位直接拒绝（退出码 1）。
   调用方的规矩：本脚本退出码非 0、或输出读不懂，一律按标准档走——快档只给成功算出快档的改动；
@@ -41,7 +48,8 @@
 输入：当前目录所在仓（或 --repo）、仓根的 pr-loop.json（或 --config）、git 引用。
 输出：stdout 一个 JSON 对象：lane（最终档位）、computed_lane、raised_from / reason、code_lines、high_risk_code_lines、
   base / head / dirty、files（每个文件的路径、状态、行数、归类、是否在白名单上、理由）。stderr 一行中文摘要。
-  只读：只跑 git rev-parse / merge-base / diff / ls-files / ls-tree，--dirty 另读未跟踪文件数行数；不写文件、不联网。
+  只读：只跑 git rev-parse / merge-base / diff / ls-files / ls-tree / cat-file，--dirty 另读未跟踪文件数行数；
+  不联网，除了重跑主干那份分档器用的临时目录（跑完即删）不写文件。
 退出码：0 算出档位 · 1 --raise 低于算出的档位 · 2 用法错、配置不合法、git 读不了（ref 不存在、没有 origin/<main> 等）。
   非 0 时 stdout 为空。
 
@@ -58,12 +66,17 @@ import json
 import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import pr_loop_config  # noqa: E402  同目录模块，装进目标仓后也是兄弟文件
+
+KIT_DIR = "scripts/pr-loop"                         # install.sh 装进目标仓的位置
+CLASSIFIER_FILES = ("pr_lane.py", "pr_loop_config.py")
 
 LANES = ("fast", "standard", "high")   # 由低到高；--raise 只能往右走
 LANE_ZH = {"fast": "快档", "standard": "标准档", "high": "高风险档"}
@@ -371,10 +384,44 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def compute(args: argparse.Namespace) -> LaneReading:
-    top = toplevel(args.repo)
-    config = pr_loop_config.load(args.config or top / pr_loop_config.CONFIG_NAME)
-    return read_changes(top, config, args.base, args.head or "HEAD", args.dirty)
+def main_classifier(top: Path, main_branch: str) -> dict[str, bytes] | None:
+    """origin/<主干> 上那份分档器的源码（文件名 → 字节）；主干上还没装起步包（或没有 origin/<主干>）时返回 None。"""
+    blobs = {name: subprocess.run(["git", "-C", str(top), "cat-file", "blob",
+                                   f"refs/remotes/origin/{main_branch}:{KIT_DIR}/{name}"], capture_output=True)
+             for name in CLASSIFIER_FILES}
+    if all(blob.returncode == 0 for blob in blobs.values()):
+        return {name: blob.stdout for name, blob in blobs.items()}
+    else:
+        return None
+
+
+def is_running_copy(sources: dict[str, bytes]) -> bool:
+    return all((HERE / name).read_bytes() == source for name, source in sources.items())
+
+
+def run_classifier(sources: dict[str, bytes], argv: list[str],
+                   config_text: str | None = None) -> subprocess.CompletedProcess:
+    """把这份分档器写进临时目录跑；给了 config_text 就一并写进去，用 --config 指过去。"""
+    with tempfile.TemporaryDirectory(prefix="pr-lane-") as tmp:
+        for name, source in sources.items():
+            (Path(tmp) / name).write_bytes(source)
+        if config_text is None:
+            config_args = []
+        else:
+            config_path = Path(tmp) / pr_loop_config.CONFIG_NAME
+            config_path.write_text(config_text, encoding="utf-8")
+            config_args = ["--config", str(config_path)]
+        return subprocess.run([sys.executable, str(Path(tmp) / "pr_lane.py"), *argv, *config_args],
+                              capture_output=True, text=True)
+
+
+def relay_main_copy(top: Path, sources: dict[str, bytes], argv: list[str]) -> int:
+    print("pr_lane：本地这份分档器和 origin 主干上的不一样，按主干那份判（改了分档器的 PR 判不了它自己）",
+          file=sys.stderr)
+    completed = run_classifier(sources, [*argv, "--repo", str(top)])
+    sys.stdout.write(completed.stdout)
+    sys.stderr.write(completed.stderr)
+    return completed.returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -387,8 +434,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.dirty and args.head is not None:
         parser.error("--dirty 读到工作区为止，head 就是当前 HEAD，不能再给 --head")
     try:
-        reading = compute(args)
+        top = toplevel(args.repo)
+        config = pr_loop_config.load(args.config or top / pr_loop_config.CONFIG_NAME)
     except (GitError, pr_loop_config.ConfigError) as exc:
+        print(f"pr_lane：{exc}", file=sys.stderr)
+        return 2
+    sources = main_classifier(top, config.main_branch)
+    if sources is not None and not is_running_copy(sources):
+        return relay_main_copy(top, sources, sys.argv[1:] if argv is None else argv)
+    else:
+        return judge(args, top, config)
+
+
+def judge(args: argparse.Namespace, top: Path, config: pr_loop_config.Config) -> int:
+    try:
+        reading = read_changes(top, config, args.base, args.head or "HEAD", args.dirty)
+    except GitError as exc:
         print(f"pr_lane：{exc}", file=sys.stderr)
         return 2
     try:

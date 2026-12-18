@@ -30,6 +30,7 @@
 | L17 | pr_lane.py | --raise 只能往上调 | test_pr_lane.py | killed |
 | L18 | pr_lane.py | --dirty 并上暂存区（暂存后改回去的也算） | test_pr_lane.py | killed |
 | L19 | pr_lane.py | --dirty 不读未跟踪 .env* 的内容 | test_pr_lane.py | killed |
+| L20 | pr_lane.py | 本地分档器跟主干那份不一样时按主干那份判 | test_pr_lane.py | killed（定向） |
 | K1 | known_red.py | 过期条目罩不住红 | test_known_red.py | killed |
 | K2 | known_red.py | 到期日当天仍有效 | test_known_red.py | killed |
 | K3 | known_red.py | 有效期不超过 max_days | test_known_red.py | killed |
@@ -50,4 +51,8 @@
 | B6 | batch.py | 全量门前删掉旧结果 | test_batch.py | killed |
 | B7 | batch.py | 不 force push | test_batch.py | killed |
 | B8 | batch.py | 每合进一个 PR 跑合并后检查，红了停在那个 PR | test_batch.py | killed |
+| B9 | batch.py | 批次的分档器代码取 origin/<主干> 那份，不用运行者本地那份 | test_batch.py | killed（定向） |
 | I1 | install.sh | AGENTS.md 段重复运行不重复追加 | test_install.py | killed |
+
+L20、B9 是后加的两条，没有重跑整张表：用 `run_mutations.apply_and_run` 逐条跑，测试命令加 `-k classifier`
+（只跑管「分档器取主干那份」的测试；基线两条都绿，变异后都红，退出码 1）。整张表重跑一次才能把「（定向）」去掉。

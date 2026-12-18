@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import pr_lane
-from conftest import PlumbingRepo, write_config
+from conftest import KIT, PlumbingRepo, write_config
 
 BASE_FILES = {
     "src/app.py": "x = 1\n",
@@ -258,6 +260,54 @@ def test_default_base_is_merge_base_with_origin_main(repo: PlumbingRepo, run_lan
     code, reading = run_lane(repo)
     assert code == 0
     assert reading["base"] == base and reading["lane"] == "fast"
+
+
+# ---- 分档器取主干那份 ----
+
+FORCE_FAST = ('        elif self.files and all(verdict.fast for verdict in self.files):\n            return "fast"\n'
+              '        else:\n            return "standard"',
+              '        else:\n            return "fast"')
+
+
+def kit_sources(edit: tuple[str, str] | None = None) -> dict[str, str]:
+    """起步包的分档器（文件名 → 源码）；edit = (原文, 改成) 改 pr_lane.py。"""
+    sources = {name: (KIT / name).read_text() for name in pr_lane.CLASSIFIER_FILES}
+    if edit is not None:
+        assert sources["pr_lane.py"].count(edit[0]) == 1
+        sources["pr_lane.py"] = sources["pr_lane.py"].replace(*edit)
+    return sources
+
+
+def on_main_with_classifier(repo: PlumbingRepo) -> str:
+    base = repo.commit({**BASE_FILES, **{f"{pr_lane.KIT_DIR}/{name}": source for name, source in kit_sources().items()}})
+    repo.git("update-ref", "refs/remotes/origin/main", base)
+    return base
+
+
+def test_pr_editing_the_classifier_is_judged_by_the_copy_on_main(repo: PlumbingRepo, config_path: Path,
+                                                                 tmp_path: Path) -> None:
+    on_main_with_classifier(repo)
+    edited = kit_sources(FORCE_FAST)
+    repo.commit({f"{pr_lane.KIT_DIR}/pr_lane.py": edited["pr_lane.py"]})
+    branch_kit = tmp_path / "branch-kit"          # PR 分支检出里那份：放宽过快档条件
+    branch_kit.mkdir()
+    for name, source in edited.items():
+        (branch_kit / name).write_text(source)
+    completed = subprocess.run([sys.executable, str(branch_kit / "pr_lane.py"), "--repo", str(repo.path),
+                                "--config", str(config_path)], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["lane"] == "standard"
+    assert "按主干那份判" in completed.stderr
+
+
+def test_same_classifier_as_main_runs_in_place(repo: PlumbingRepo, config_path: Path,
+                                               capsys: pytest.CaptureFixture) -> None:
+    on_main_with_classifier(repo)
+    repo.commit({"docs/new.md": "x\n"})
+    code = pr_lane.main(["--repo", str(repo.path), "--config", str(config_path)])
+    captured = capsys.readouterr()
+    assert code == 0 and json.loads(captured.out)["lane"] == "fast"
+    assert "按主干那份判" not in captured.err
 
 
 def test_missing_origin_main_exits_2(repo: PlumbingRepo, run_lane) -> None:

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import batch
-from conftest import FakeGh, run_git, write_config
+from conftest import KIT, FakeGh, run_git, write_config
 
 REMOTE_URL = "https://github.com/acme/demo.git"
 DAY = "2026-12-17"
@@ -27,7 +30,7 @@ echo "$PR_LOOP_PR" >> ../checks.log
 class World:
     """work 是本地克隆（在 main 上），bare 是它的 origin；PR 分支推到 bare 上，PR 元数据写进假 gh 的状态。"""
 
-    def __init__(self, root: Path, gh: FakeGh, **config: object) -> None:
+    def __init__(self, root: Path, gh: FakeGh, *, classifier_on_main: bool = True, **config: object) -> None:
         self.root, self.gh, self.prs = root, gh, {}
         self.bare = root / "remote.git"
         run_git(root, "init", "--quiet", "--bare", str(self.bare))
@@ -38,7 +41,10 @@ class World:
         run_git(self.work, "remote", "add", "origin", REMOTE_URL)
         write_config(self.work / "pr-loop.json", full_gate={"command": "bash gate.sh", "results": ".pr-loop/r.json"},
                      **config)
-        self.commit({"gate.sh": GATE_SH, "check.sh": CHECK_SH, ".gitignore": ".pr-loop/\n", "shared.txt": "base\n", "other.txt": "base\n"})
+        classifier = ({f"scripts/pr-loop/{name}": (KIT / name).read_text() for name in batch.pr_lane.CLASSIFIER_FILES}
+                      if classifier_on_main else {})
+        self.commit({"gate.sh": GATE_SH, "check.sh": CHECK_SH, ".gitignore": ".pr-loop/\n", "shared.txt": "base\n",
+                     "other.txt": "base\n", **classifier})
         run_git(self.work, "push", "--quiet", "origin", "main")
         self.worktree = root / "batch-wt"
 
@@ -145,6 +151,46 @@ def test_rules_come_from_origin_main_not_from_the_pr(world: World, capsys: pytes
     run_git(world.work, "checkout", "--quiet", "feat-1")   # 在 PR 分支上起批：本地配置是放宽过的那份
     assert world.run(1) == 2
     assert "高风险档" in capsys.readouterr().err
+
+
+def runner_kit(root: Path, edit: tuple[str, str] | None = None) -> Path:
+    """运行者本地的一份起步包（批次从它起跑）；edit = (原文, 改成) 改它的 pr_lane.py，模拟停在改过分档器的 PR 分支上。"""
+    kit = root / "runner-kit"
+    kit.mkdir()
+    for source in KIT.glob("*.py"):
+        shutil.copy(source, kit / source.name)
+    if edit is not None:
+        lane = kit / "pr_lane.py"
+        text = lane.read_text()
+        assert text.count(edit[0]) == 1
+        lane.write_text(text.replace(*edit))
+    return kit
+
+
+def run_script(world: World, kit: Path, *numbers: int) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(kit / "batch.py"), *map(str, numbers), "--repo", str(world.work),
+                           "--date", DAY, "--worktree", str(world.worktree)], capture_output=True, text=True)
+
+
+NO_HIGH_LANE = ('        if self.code_lines > self.threshold:\n            return "high"\n        elif self.files',
+                "        if self.files")
+
+
+def test_classifier_comes_from_origin_main_not_from_the_runner(world: World) -> None:
+    world.pr(1, {"src/big.py": "".join(f"v{i} = {i}\n" for i in range(30))})
+    completed = run_script(world, runner_kit(world.root, NO_HIGH_LANE), 1)
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert "高风险档" in completed.stderr
+    assert world.remote_batches() == "" and world.gh.calls_of("pr", "create") == []
+
+
+def test_no_classifier_on_origin_main_stops_before_anything(tmp_path: Path, fake_gh: FakeGh,
+                                                            capsys: pytest.CaptureFixture) -> None:
+    world = World(tmp_path, fake_gh, classifier_on_main=False)
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 2
+    assert "分档器" in capsys.readouterr().err
+    assert world.remote_batches() == "" and not world.worktree.exists()
 
 
 def test_head_mismatch_stops_in_preflight(world: World, capsys: pytest.CaptureFixture) -> None:

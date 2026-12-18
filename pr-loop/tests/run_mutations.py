@@ -80,6 +80,8 @@ MUTATIONS = (
              "tracked = diff_changes(top, (base_sha,))", "test_pr_lane.py", "--dirty 并上暂存区（暂存后改回去的也算）"),
     Mutation("L19", "pr_lane.py", ' or PurePosixPath(clean_name).name.startswith(".env")', "",
              "test_pr_lane.py", "--dirty 不读未跟踪 .env* 的内容"),
+    Mutation("L20", "pr_lane.py", "if sources is not None and not is_running_copy(sources):", "if False:",
+             "test_pr_lane.py", "本地分档器跟主干那份不一样时按主干那份判"),
     Mutation("K1", "known_red.py", "if today <= entry.until}", "}", "test_known_red.py", "过期条目罩不住红"),
     Mutation("K2", "known_red.py", "if today <= entry.until}", "if today < entry.until}", "test_known_red.py",
              "到期日当天仍有效"),
@@ -117,6 +119,9 @@ MUTATIONS = (
              "test_batch.py", "不 force push"),
     Mutation("B8", "batch.py", "            check_after_merge(batch, pr, batch.config.batch_post_merge_command)\n",
              "            pass\n", "test_batch.py", "每合进一个 PR 跑合并后检查，红了停在那个 PR"),
+    Mutation("B9", "batch.py", "sources = pr_lane.main_classifier(top, config.main_branch)",
+             "sources = {name: (Path(pr_lane.__file__).parent / name).read_bytes() for name in pr_lane.CLASSIFIER_FILES}",
+             "test_batch.py", "批次的分档器代码取 origin/<主干> 那份，不用运行者本地那份"),
     Mutation("I1", "install.sh", "if counts == (0, 0):", "if True:", "test_install.py",
              "AGENTS.md 段重复运行不重复追加"),
 )

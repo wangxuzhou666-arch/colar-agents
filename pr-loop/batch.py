@@ -10,6 +10,8 @@
      批次的规矩（门命令、必过门、前置命令、分档参数）取 origin/<主干> 上的 pr-loop.json：
      批里的 PR 改了配置（放宽必过门、换门命令），也管不到判它自己的这一批。
      分档（pr_lane.py，base = origin/<主干>）：高风险档不进批，它自己单独跑一次全量门；分档出错按标准档放行。
+     分档器的代码也取 origin/<主干> 上那份（写进临时目录跑），不用运行者本地这份：本地这份可能就是批里某个 PR
+     改过的（例如删掉高风险档那一支），由它判就等于 PR 自己给自己定档。主干上没有分档器就停（退出码 2）。
   2. 冲突预演：从 origin/<主干>（--resume 时从批次工作树的头）起，用 git merge-tree --write-tree 把整批 PR 按顺序
      依次预演一遍（只往对象库写临时对象，不动任何分支、索引和工作区），把所有会冲突的 PR 和文件一次列全。
      有冲突就只打印这份清单，不建分支、不开合。冲突的 PR 不计入后面的预演基础：后面的 PR 是对着「去掉它的批次」
@@ -156,8 +158,12 @@ def load_local_config(top: Path) -> pr_loop_config.Config:
         raise Stop(2, str(exc)) from exc
 
 
+def base_config_text(top: Path, main_branch: str) -> str:
+    return git_out(top, 2, "show", f"refs/remotes/origin/{main_branch}:{pr_loop_config.CONFIG_NAME}")
+
+
 def base_config(top: Path, main_branch: str) -> pr_loop_config.Config:
-    text = git_out(top, 2, "show", f"refs/remotes/origin/{main_branch}:{pr_loop_config.CONFIG_NAME}")
+    text = base_config_text(top, main_branch)
     try:
         return pr_loop_config.loads(text, f"origin/{main_branch}:{pr_loop_config.CONFIG_NAME}")
     except pr_loop_config.ConfigError as exc:
@@ -184,12 +190,20 @@ def fetch(top: Path, main_branch: str, views: list[dict]) -> None:
 
 
 def lane_of(top: Path, config: pr_loop_config.Config, sha: str) -> tuple[str, str]:
-    """分档出错按标准档：快档只给成功算出快档的改动，标准档本来就该进批。"""
-    try:
-        reading = pr_lane.read_changes(top, config, f"refs/remotes/origin/{config.main_branch}", sha, False)
-    except pr_lane.GitError as exc:
-        return "standard", f"分档脚本出错，按标准档：{exc}"
-    return reading.lane, f"可执行代码行 {reading.code_lines}/{reading.threshold}"
+    """用 origin/<主干> 上那份分档器 + 那份配置判：运行者本地那份可能正是批里某个 PR 改过的。
+    分档出错按标准档：快档只给成功算出快档的改动，标准档本来就该进批。"""
+    main_ref = f"refs/remotes/origin/{config.main_branch}"
+    sources = pr_lane.main_classifier(top, config.main_branch)
+    if sources is None:
+        raise Stop(2, f"origin/{config.main_branch} 上没有 {pr_lane.KIT_DIR}/ 的分档器：批次只认主干上那份，"
+                      "先把起步包合进主干")
+    completed = pr_lane.run_classifier(sources, ["--repo", str(top), "--base", main_ref, "--head", sha],
+                                       base_config_text(top, config.main_branch))
+    if completed.returncode != 0:
+        return "standard", f"分档脚本出错，按标准档：{first_line(completed.stderr)}"
+    else:
+        reading = json.loads(completed.stdout)
+        return reading["lane"], f"可执行代码行 {reading['code_lines']}/{reading['high_risk_code_lines']}"
 
 
 def verified(top: Path, config: pr_loop_config.Config, view: dict) -> PullRequest:
