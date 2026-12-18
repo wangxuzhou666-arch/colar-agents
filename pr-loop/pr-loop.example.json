@@ -1,0 +1,22 @@
+{
+  "$schema": "./scripts/pr-loop/pr-loop.schema.json",
+  "version": 1,
+  "main_branch": "main",
+  "test_roots": {
+    "api/tests": ["test_*.py"],
+    "web/e2e": ["*.spec.ts"]
+  },
+  "docs_dirs": ["docs"],
+  "high_risk_code_lines": 1500,
+  "full_gate": {
+    "command": "bash scripts/full_gate.sh",
+    "results": ".pr-loop/gate-results.json"
+  },
+  "area_gate_command": null,
+  "batch_pre_commands": [],
+  "required_gates": ["tests", "lint"],
+  "known_red": {
+    "path": "pr-loop-known-red.json",
+    "max_days": 30
+  }
+}
