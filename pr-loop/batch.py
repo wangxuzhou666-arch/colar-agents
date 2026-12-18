@@ -512,4 +512,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # 合并后检查、前置命令、全量门的输出直接写同一个 fd；stdout 重定向到文件时按块缓冲，进度行会落到它们后面
+    sys.stdout.reconfigure(line_buffering=True)
     sys.exit(main())

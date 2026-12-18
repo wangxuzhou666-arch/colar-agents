@@ -287,3 +287,15 @@ def test_missing_post_merge_program_fails_before_any_merge(tmp_path: Path, fake_
     assert world.run(1) == 2
     assert "合并后检查" in capsys.readouterr().err
     assert not is_ancestor(world.worktree, first, run_git(world.worktree, "rev-parse", "HEAD"))
+
+
+def test_progress_lines_keep_their_order_when_stdout_is_a_file(tmp_path: Path, fake_gh: FakeGh) -> None:
+    world = World(tmp_path, fake_gh, batch_post_merge_command="bash -c 'echo CHECKED-$PR_LOOP_PR'")
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    log = tmp_path / "batch.log"
+    with log.open("w") as stream:   # 跟 `batch.py … > log 2>&1` 一样：stdout 不是终端
+        code = subprocess.run([sys.executable, str(runner_kit(tmp_path) / "batch.py"), "1", "--repo", str(world.work),
+                               "--date", DAY, "--worktree", str(world.worktree)], stdout=stream, stderr=stream).returncode
+    text = log.read_text()
+    assert code == 0, text
+    assert text.index("已合入 PR #1") < text.index("CHECKED-1") < text.index("批次摘要")
