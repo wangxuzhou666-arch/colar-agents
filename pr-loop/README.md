@@ -25,16 +25,31 @@ bash <起步包所在克隆>/pr-loop/install.sh <目标仓路径>
 
 ## 第一天要填 `pr-loop.json`
 
+模板里的 `web/e2e`、`tests`、`lint`、`bash scripts/full_gate.sh` 都是占位，换成自己仓的。
+
 | 字段 | 填什么 |
 |---|---|
-| `test_roots` | 测试根 → 测试文件命名，例如 `{"api/tests": ["test_*.py"]}`。只有根下、名字符合的才算测试 |
+| `test_roots` | 测试根 → 测试文件命名，例如 `{"api/tests": ["test_*.py"], "web/tests": ["*.test.js"]}`。只有根下、名字符合的才算测试 |
 | `docs_dirs` | 文档目录，例如 `["docs"]` |
-| `full_gate.command` / `full_gate.results` | 全量门命令，和它写出的结果 JSON 路径。结果格式见 `gate_status.py` 头注：要记被测 sha、是否脏树、整体退出码、每道门一行 |
-| `required_gates` | 必过门名单，不能为空。结果里缺哪一行就发 failure |
-| `batch_post_merge_command` | 建议填板块门或提交前快查（见下文批次一节）；没有就写 `null` |
-| `area_gate_command` | 板块门命令，没有就写 `null` |
+| `full_gate.command` / `full_gate.results` | 全量门命令（在仓根 `bash -c` 跑），和它写出的结果 JSON 路径。门要自己记被测 sha 和是否脏树，按下面的格式写结果 |
+| `required_gates` | 必过门名单，不能为空，名字和结果里每行的 `name` 逐字一致。结果里缺哪一行就发 failure |
+| `batch_post_merge_command` | **默认是空的（模板里是 `null`），不填就等于没开语义冲突拦截**：两个 PR 文本不冲突、合到一起才红时，批次会一路合完、推送、开草稿 PR，到最后全量门才红，也说不出是合哪个 PR 时红的。填板块门或提交前快查（见下文批次一节） |
+| `area_gate_command` | 板块门命令。没有脚本会跑它：它是每个 PR 进批前人和 AI 自己跑的那条（`AGENTS.md` 里引用），通常和 `batch_post_merge_command` 填同一条。没有就写 `null` |
 
 主干不叫 `main` 时改 `main_branch`。其余字段（`high_risk_code_lines`、`code_suffixes`、`known_red`、`batch_pre_commands`）有缺省值，拼错的字段名直接报错。
+
+全量门的结果 JSON（完整契约在 `gate_status.py` 头注）：
+
+```json
+{"sha": "<git rev-parse HEAD，门开跑时记>", "dirty": false, "exit_code": 1,
+ "gates": [{"name": "api-tests", "ok": false, "failed": ["api/tests/test_a.py::test_b"]},
+           {"name": "web-tests", "ok": true}]}
+```
+
+- `dirty`：门开跑时 `git status --porcelain --untracked-files=no` 非空就是 `true`，这样的结果不发标记。
+- `failed` 可选；给了才能逐条对照已知红名单，id 的写法由你的门定，名单里照抄。
+- 批次里跑时环境有 `PR_LOOP_SHA`、`PR_LOOP_RESULTS`（结果写到这个绝对路径）；自己手动跑时没有，门要能回落到配置里的路径。
+- 结果文件在仓内时把它的目录（缺省 `.pr-loop/`）加进 `.gitignore`，不然 `pr_lane.py --dirty` 把它算成改动，文档小改也落标准档。
 
 ## 三档怎么合
 
