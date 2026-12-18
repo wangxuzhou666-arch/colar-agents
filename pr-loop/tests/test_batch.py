@@ -17,6 +17,11 @@ if [ -e skip-results ]; then exit 0; fi
 printf '{"sha": "%s", "dirty": false, "exit_code": 0, "gates": [{"name": "tests", "ok": true}, {"name": "lint", "ok": true}]}' \\
   "$PR_LOOP_SHA" > "$PR_LOOP_RESULTS"
 """
+# 模拟「文本不冲突、合到一起才红」：术语表禁了 forbidden，另一个 PR 的页面里正好用了它
+CHECK_SH = """\
+if [ -f docs/terms.md ] && grep -q forbidden docs/page.md 2>/dev/null; then echo "terms violated" >&2; exit 1; fi
+echo "$PR_LOOP_PR" >> ../checks.log
+"""
 
 
 class World:
@@ -33,7 +38,7 @@ class World:
         run_git(self.work, "remote", "add", "origin", REMOTE_URL)
         write_config(self.work / "pr-loop.json", full_gate={"command": "bash gate.sh", "results": ".pr-loop/r.json"},
                      **config)
-        self.commit({"gate.sh": GATE_SH, ".gitignore": ".pr-loop/\n", "shared.txt": "base\n", "other.txt": "base\n"})
+        self.commit({"gate.sh": GATE_SH, "check.sh": CHECK_SH, ".gitignore": ".pr-loop/\n", "shared.txt": "base\n", "other.txt": "base\n"})
         run_git(self.work, "push", "--quiet", "origin", "main")
         self.worktree = root / "batch-wt"
 
@@ -137,6 +142,7 @@ def test_rules_come_from_origin_main_not_from_the_pr(world: World, capsys: pytes
     loosened = json.loads((world.work / "pr-loop.json").read_text())
     loosened["high_risk_code_lines"] = 10000
     world.pr(1, {"pr-loop.json": json.dumps(loosened), "src/big.py": "".join(f"v{i} = {i}\n" for i in range(30))})
+    run_git(world.work, "checkout", "--quiet", "feat-1")   # 在 PR 分支上起批：本地配置是放宽过的那份
     assert world.run(1) == 2
     assert "高风险档" in capsys.readouterr().err
 
@@ -201,3 +207,37 @@ def test_usage_errors_exit_2(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as raised:
         batch.main(argv)
     assert raised.value.code == 2
+
+
+@pytest.fixture
+def checked_world(tmp_path: Path, fake_gh: FakeGh) -> World:
+    return World(tmp_path, fake_gh, batch_post_merge_command="bash check.sh")
+
+
+def test_post_merge_check_runs_after_every_merge(checked_world: World) -> None:
+    checked_world.pr(1, {"src/a.py": "a = 1\n"})
+    checked_world.pr(2, {"src/b.py": "b = 1\n"})
+    assert checked_world.run(1, 2) == 0
+    assert (checked_world.root / "checks.log").read_text().split() == ["1", "2"]
+
+
+def test_post_merge_check_red_stops_at_that_pr(checked_world: World, capsys: pytest.CaptureFixture) -> None:
+    checked_world.pr(1, {"docs/terms.md": "banned: forbidden\n"})
+    second = checked_world.pr(2, {"docs/page.md": "this page says forbidden\n"})
+    third = checked_world.pr(3, {"src/c.py": "c = 1\n"})
+    assert checked_world.run(1, 2, 3) == 5
+    err = capsys.readouterr().err
+    assert "合入 PR #2" in err and "合并后检查红了" in err
+    head = run_git(checked_world.worktree, "rev-parse", "HEAD")
+    assert is_ancestor(checked_world.worktree, second, head)
+    assert not is_ancestor(checked_world.worktree, third, head)   # 后面的 PR 没合
+    assert checked_world.remote_batches() == "" and checked_world.gh.calls_of("pr", "create") == []
+
+
+def test_missing_post_merge_program_fails_before_any_merge(tmp_path: Path, fake_gh: FakeGh,
+                                                           capsys: pytest.CaptureFixture) -> None:
+    world = World(tmp_path, fake_gh, batch_post_merge_command="bash no-such-check.sh")
+    first = world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 2
+    assert "合并后检查" in capsys.readouterr().err
+    assert not is_ancestor(world.worktree, first, run_git(world.worktree, "rev-parse", "HEAD"))

@@ -40,6 +40,10 @@
       "type": ["string", "null"],
       "description": "板块门命令：每个 PR 只跑它碰到的板块。没有就写 null，标准档 PR 进批前只靠审稿。"
     },
+    "batch_post_merge_command": {
+      "type": ["string", "null"],
+      "description": "批次每合进一个 PR 就在批次工作树里 bash -c 跑一次（环境里有 PR_LOOP_PR、PR_LOOP_SHA、PR_LOOP_BRANCH）。merge-tree 预演只看得到文本冲突：两个 PR 文本上不冲突、合到一起才红（例如一个带进来的检查把另一个的内容判红），只有合完跑一遍才抓得到。红了就停在那个 PR，不合后面的。建议填板块门或提交前快查；没有就写 null。"
+    },
     "batch_pre_commands": {
       "type": "array", "items": {"type": "string", "minLength": 1}, "default": [],
       "description": "批次在全量门之前按顺序跑的命令（批次工作树里 bash -c）：运行时预检、受保护文件改动后刷新记录、提交范围预检之类。任一条非 0 就不跑全量门。"

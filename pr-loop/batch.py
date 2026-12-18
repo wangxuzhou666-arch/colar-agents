@@ -20,8 +20,13 @@
      逐个 git merge --no-ff 已核对的那个提交（不是分支名：核对之后有人再推，也合不进来）。预演之后真合并仍冲突
      （例如仓库自己的合并钩子拒绝）就停：列出冲突文件，工作树留在合并中的状态，不自动解、不 abort。人处理完提交后，
      带同一串 PR 号加 --resume <工作树> 重跑：已经合进去的 PR 自动跳过，其余照常往下走。后面任何一步停下也一样能续。
-     合并之间脚本不跑任何测试：测试只在最后的全量门里跑一次，不重复跑（仓库自己的 git 钩子照常生效）。
+     每合进一个 PR，跑一次 pr-loop.json 的 batch_post_merge_command（可空；建议填板块门或提交前快查，在批次工作树里
+     bash -c，环境里另有 PR_LOOP_PR = 刚合进的 PR 号）。merge-tree 预演只看得到文本冲突：两个 PR 文本上不冲突，
+     合到一起却红（例如 A 带进来的文档检查把 B 的措辞判红），只有合完跑一遍才抓得到。红了就停在那个 PR：
+     它的合并提交留在批次工作树里，后面的 PR 不合，什么都没推（退出码 5）。--resume 时已合进去的 PR 不重跑这项检查。
+     除此之外合并之间不跑测试：完整的测试只在最后的全量门里跑一次（仓库自己的 git 钩子照常生效）。
   4. 运行时预检：全量门命令和每条前置命令的程序在批次工作树里找得到（解释器后面跟的脚本文件也要在）。
+     合并后检查的命令在第一次合并之前就查（从主干切出的工作树里要找得到）。
      放在推送之前：找不到就别推、别开 PR、别去排队等全量门。
   5. 推送：git push origin HEAD:refs/heads/<批次分支>，普通推送。全量门之前先推：标记只能挂在远端有的提交上。
   6. 开草稿 PR，标题由脚本给：chore(batch): merge <批次分支> (#a #b …)。仓库不支持草稿时才退回普通 PR，标题加 [WIP]；
@@ -39,7 +44,8 @@
   python3 scripts/pr-loop/batch.py 12 15 18 --resume <批次工作树>      # 解完冲突之后接着跑
 输出：stdout 进度与最后的摘要；全量门自己的输出照原样透出来。
 退出码：0 全量门无新红（等仓主点头）· 1 全量门证不了绿 · 2 用法错或预检没过（什么都没推）·
-  3 合并冲突：预演查出的（没建分支）或真合并时的（停在批次工作树里）· 4 推送、开 PR 或前置命令失败（全量门没跑）。
+  3 合并冲突：预演查出的（没建分支）或真合并时的（停在批次工作树里）· 4 推送、开 PR 或前置命令失败（全量门没跑）·
+  5 合并后检查红了（停在批次工作树里，什么都没推）。
   需要 git 2.38 以上（merge-tree --write-tree）。
 """
 from __future__ import annotations
@@ -281,6 +287,21 @@ def conflict_report(batch: Batch, pr: PullRequest, completed: subprocess.Complet
     ])
 
 
+def check_after_merge(batch: Batch, pr: PullRequest, command: str) -> None:
+    head = git_out(batch.worktree, 5, "rev-parse", "HEAD").strip()
+    print(f"batch：合并后检查 {command}")
+    env = command_env(batch, head, PR_LOOP_PR=str(pr.number))
+    code = subprocess.run(["bash", "-c", command], cwd=batch.worktree, env=env).returncode
+    if code != 0:
+        raise Stop(5, "\n".join([
+            f"合入 PR #{pr.number}（{pr.branch} @{pr.sha[:12]}）之后，合并后检查红了（退出码 {code}）：{command}",
+            "文本上不冲突、合到一起才红：多半是它和批里排在它前面的 PR（或主干）语义上撞了。后面的 PR 没合，什么都没推。",
+            f"批次工作树：{batch.worktree}（PR #{pr.number} 的合并提交还在里面，HEAD = {head[:12]}）",
+            f"处理：修在 PR #{pr.number}（或和它撞的那个 PR）自己的分支上，然后重开一批；",
+            f"  或把它移出这一批：git -C {batch.worktree} reset --hard HEAD~1，再 --resume，不带 {pr.number}。",
+        ]))
+
+
 def merge_prs(batch: Batch, numbers: list[int]) -> None:
     for pr in batch.prs:
         if is_ancestor(batch.worktree, pr.sha, "HEAD"):
@@ -291,6 +312,8 @@ def merge_prs(batch: Batch, numbers: list[int]) -> None:
         if completed.returncode != 0:
             raise Stop(3, conflict_report(batch, pr, completed, numbers))
         print(f"batch：已合入 PR #{pr.number} @{pr.sha[:12]}")
+        if batch.config.batch_post_merge_command is not None:
+            check_after_merge(batch, pr, batch.config.batch_post_merge_command)
 
 
 def command_problem(worktree: Path, command: str) -> str | None:
@@ -434,6 +457,10 @@ def run_batch(args: argparse.Namespace) -> int:
         preview_conflicts(top, git_out(worktree, 2, "rev-parse", "HEAD").strip(), prs)
     batch = Batch(worktree.resolve(), branch, slug, config, prs)
     print(f"batch：{branch} → {batch.worktree}")
+    early = (command_problem(batch.worktree, config.batch_post_merge_command)
+             if config.batch_post_merge_command is not None else None)
+    if early is not None:
+        raise Stop(2, f"运行时预检没过（还没合、没推送）：合并后检查 {early}")
     merge_prs(batch, args.numbers)
     problems = [problem for problem in (command_problem(batch.worktree, command)
                                         for command in (*config.batch_pre_commands, config.full_gate_command)) if problem]

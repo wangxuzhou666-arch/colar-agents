@@ -13,6 +13,7 @@
     "results": ".pr-loop/gate-results.json"
   },
   "area_gate_command": null,
+  "batch_post_merge_command": null,
   "batch_pre_commands": [],
   "required_gates": ["tests", "lint"],
   "known_red": {

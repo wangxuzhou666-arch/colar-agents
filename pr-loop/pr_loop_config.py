@@ -28,7 +28,7 @@ DEFAULT_CODE_SUFFIXES = (
 )
 KNOWN_KEYS = frozenset({
     "$schema", "version", "main_branch", "test_roots", "docs_dirs", "high_risk_code_lines", "code_suffixes",
-    "full_gate", "area_gate_command", "batch_pre_commands", "required_gates", "known_red",
+    "full_gate", "area_gate_command", "batch_post_merge_command", "batch_pre_commands", "required_gates", "known_red",
 })
 FULL_GATE_KEYS = frozenset({"command", "results"})
 KNOWN_RED_KEYS = frozenset({"path", "max_days"})
@@ -48,6 +48,7 @@ class Config:
     full_gate_command: str
     full_gate_results: str                   # 相对仓根
     area_gate_command: str | None
+    batch_post_merge_command: str | None    # 批次里每合进一个 PR 跑一次；None = 不跑
     batch_pre_commands: tuple[str, ...]
     required_gates: tuple[str, ...]
     known_red_path: str                      # 相对仓根
@@ -90,6 +91,8 @@ def parse(raw: object, source: str) -> Config:
         full_gate_command=_text(full_gate.get("command"), "full_gate.command", source),
         full_gate_results=_repo_path(full_gate.get("results"), "full_gate.results", source),
         area_gate_command=_optional_text(raw.get("area_gate_command"), "area_gate_command", source),
+        batch_post_merge_command=_optional_text(raw.get("batch_post_merge_command"), "batch_post_merge_command",
+                                                source),
         batch_pre_commands=tuple(_text(item, "batch_pre_commands[]", source)
                                  for item in _list(raw.get("batch_pre_commands", []), "batch_pre_commands", source)),
         required_gates=_required_gates(raw.get("required_gates"), source),
