@@ -96,8 +96,19 @@ python3 scripts/pr-loop/batch.py 12 15 18
 | 预演报冲突（退出码 3，没建分支） | 冲突的 PR 在自己的分支上吸收主干解掉，或移出这一批，再重跑 |
 | 真合并冲突、合并后检查红、前置命令失败 | 按脚本打印的提示处理批次工作树，然后带同一串 PR 号加 `--resume <批次工作树>` 接着跑 |
 | 全量门有新红 | 找出是哪个 PR 带来的，修在那个 PR 自己的分支上，再重跑批次 |
-| 红修不完、又不该挡住所有合并 | 登记进已知红名单：每条写 `reason`（为什么红、谁认领）、`renewed`、`until`，有效期不超过 `known_red.max_days`。过期就重新拦，转绿了就删 |
+| 红修不完、又不该挡住所有合并 | 登记进已知红名单（格式见下）：每条写 `reason`（为什么红、谁认领）、`renewed`、`until`，有效期不超过 `known_red.max_days`。过期就重新拦，转绿了就删 |
 | `gate_status.py` 退出 3、没发标记 | 结果文件缺失、记的 sha 不是这个提交或跑在脏树上：在干净树上对这个提交重跑全量门 |
 | `gate_status.py` 退出 1 | 标记没发出去（没登录、断网、提交还没推送），门的结论不变；修好再发 |
 
-起步包自己的测试：`pytest pr-loop/tests`；变异自证的读数在 `tests/MUTATION.md`。
+已知红名单放在 `known_red.path`（缺省仓根 `pr-loop-known-red.json`），跟代码一起提交；每道门最多一条：
+
+```json
+{"version": 1, "entries": [
+  {"gate": "api-tests", "reason": "负价格还不支持，后端组在修", "renewed": "2026-12-17", "until": "2027-01-10",
+   "items": [{"id": "api/tests/test_a.py::test_b", "owner": "后端组"}]}]}
+```
+
+`gate` 是结果里的门名。`items` 可选：给了只罩住这几条，`id` 与结果 `failed` 里的写法逐字一致；不给就罩住整道门。
+`renewed` 不能晚于今天，续期同时改 `renewed` 和 `until`。逐条判定写在 `known_red.py` 头注。
+
+起步包自己的测试要 pytest（脚本本身只用标准库）：`python3 -m pytest pr-loop/tests`；变异自证的读数在 `tests/MUTATION.md`。
