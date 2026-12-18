@@ -431,7 +431,9 @@ def mark(batch: Batch, sha: str, results: Path) -> tuple[gate_status.Decision, s
 
 
 def summary(batch: Batch, url: str, sha: str, gate_code: int, decision: gate_status.Decision, note: str) -> str:
-    conclusion = (f"全量门无新红。要合就去 {url} 点合并，合并时核对头 = {sha}；脚本不合并任何 PR。"
+    # 草稿 PR 过了必过检查，GitHub 也报 mergeStateStatus=CLEAN，但没有合并按钮：先转正才合得了
+    conclusion = (f"全量门无新红。要合：草稿先转正 gh pr ready {url}，再 gh pr merge {url} --merge --match-head-commit {sha}"
+                  "（头变了就不合）；脚本不合并任何 PR。"
                   if decision.state == "success" else
                   "全量门证不了绿：先别合。找出是哪个 PR 带来的红（看新红条目归谁、或拆小批次重跑），修掉后重跑。")
     return "\n".join([

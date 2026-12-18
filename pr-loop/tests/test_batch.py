@@ -111,6 +111,16 @@ def test_happy_path_merges_pushes_opens_draft_and_posts(world: World, capsys: py
     assert "==== 批次摘要 ====" in capsys.readouterr().out
 
 
+def test_summary_says_to_undraft_and_merge_the_checked_head(world: World, capsys: pytest.CaptureFixture) -> None:
+    # 草稿 PR 过了必过检查也报 CLEAN，却没有合并按钮：摘要要给出转正和钉住头的合并命令
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 0
+    head, url = world.remote_head(BRANCH), "https://github.com/acme/demo/pull/99"
+    out = capsys.readouterr().out
+    assert f"gh pr ready {url}" in out
+    assert f"gh pr merge {url} --merge --match-head-commit {head}" in out
+
+
 def test_draft_unsupported_falls_back_to_wip_title(world: World) -> None:
     world.gh.update(draft_unsupported=True)
     world.pr(1, {"src/a.py": "a = 1\n"})
