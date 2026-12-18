@@ -128,3 +128,6 @@ integrations/qwen/agents/
 .house-rules-label-batch.json
 .house-rules/
 # house-rules:end
+
+# 创业项目放在仓外的私有位置，不进公开仓
+创业项目/
