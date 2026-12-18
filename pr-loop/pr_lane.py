@@ -160,13 +160,13 @@ def looks_like_test(path: str, config: pr_loop_config.Config) -> bool:
 def parse_raw(raw: str) -> list[tuple[str, str, str, str, str]]:
     """`git diff --raw -z`：`:旧模式 新模式 旧sha 新sha 状态\\0路径\\0`，改名 / 复制带两条路径（旧、新）。
     返回 (状态字母, 旧模式, 新模式, 旧路径, 新路径)。"""
-    tokens = raw.split("\0")   # 输出以 \0 结尾，最后一个 token 恒为空串，循环靠它停下
+    fields = raw.split("\0")   # 输出以 \0 结尾，最后一段恒为空串，循环靠它停下
     entries = []
     i = 0
-    while tokens[i]:
-        old_mode, new_mode, _old_sha, _new_sha, status = tokens[i].lstrip(":").split(" ")
+    while fields[i]:
+        old_mode, new_mode, _old_sha, _new_sha, status = fields[i].lstrip(":").split(" ")
         width = 2 if status[0] in "RC" else 1
-        paths = tokens[i + 1:i + 1 + width]
+        paths = fields[i + 1:i + 1 + width]
         entries.append((status[0], old_mode, new_mode, paths[0], paths[-1]))
         i += 1 + width
     return entries
@@ -174,16 +174,16 @@ def parse_raw(raw: str) -> list[tuple[str, str, str, str, str]]:
 
 def parse_numstat(raw: str) -> dict[tuple[str, str], int]:
     """`git diff --numstat -z`：普通文件 `增\\t删\\t路径\\0`；改名 `增\\t删\\t\\0旧路径\\0新路径\\0`；二进制的增删是 `-`。"""
-    tokens = raw.split("\0")
+    fields = raw.split("\0")
     lines: dict[tuple[str, str], int] = {}
     i = 0
-    while tokens[i]:
-        added, deleted, path = tokens[i].split("\t", 2)
+    while fields[i]:
+        added, deleted, path = fields[i].split("\t", 2)
         if path:
             key = (path, path)
             i += 1
         else:
-            key = (tokens[i + 1], tokens[i + 2])
+            key = (fields[i + 1], fields[i + 2])
             i += 3
         lines[key] = 0 if added == "-" else int(added) + int(deleted)
     return lines

@@ -363,13 +363,13 @@ def test_dirty_skips_untracked_directory_symlinks(checked_out: PlumbingRepo, run
 
 
 def test_dirty_never_reads_untracked_env_files(checked_out: PlumbingRepo, run_lane) -> None:
-    secret = checked_out.path / ".env"
-    secret.write_text("TOKEN=x\n")
-    secret.chmod(0o000)   # 读了就会 PermissionError
+    env_file = checked_out.path / ".env"
+    env_file.write_text("PLACEHOLDER=1\n")
+    env_file.chmod(0o000)   # 读了就会 PermissionError
     try:
         reading = dirty_lane(run_lane, checked_out)
     finally:
-        secret.chmod(0o600)
+        env_file.chmod(0o600)
     assert file_entry(reading, ".env")["lines"] == 0
     assert reading["lane"] == "standard"
 

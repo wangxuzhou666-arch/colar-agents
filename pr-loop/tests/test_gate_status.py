@@ -122,7 +122,7 @@ def test_non_github_origin_exits_1_without_calling_gh(repo: Path, fake_gh: FakeG
 
 @pytest.mark.parametrize("url, slug", [
     ("https://github.com/acme/demo.git", "acme/demo"),
-    ("https://x-access-token:abc@github.com/acme/demo", "acme/demo"),
+    ("https://ci:placeholder@github.com/acme/demo", "acme/demo"),
     ("git@github.com:acme/demo.git", "acme/demo"),
     ("ssh://git@github.com/acme/demo.git", "acme/demo"),
     ("https://github.com.evil/acme/demo.git", None),
