@@ -23,6 +23,22 @@ bash <起步包所在克隆>/pr-loop/install.sh <目标仓路径>
 
 可以重复跑：脚本每次覆盖成最新版，`AGENTS.md` 的段原地刷新、不重复追加。安装不暂存、不提交，看过 `git status` 自己提交。`AGENTS.md` 里的标记不成对时退出 2，什么都不写。
 
+装完、填完 `pr-loop.json` 之后：
+
+- 校验配置：`python3 scripts/pr-loop/pr_lane.py --dirty`。配置不合法时退出 2，报错里点名是哪个字段；没有单独的校验命令。
+- 装包这个改动自己是高风险档（起步包脚本约 1600 行可执行代码，超过缺省的 1500），照高风险档走：不进批，单独跑一次全量门、发标记（见下文「单独发标记」）。
+- 主干有保护（规则集要求必须走 PR、必过 `local-full-gate`）时，直接推主干会被拒，装包也得开 PR，由仓主合。起步包进主干之前，批次用不了（`batch.py` 要主干上的配置和分档器，退出 2）。
+
+## 单独发标记
+
+高风险档、装包 PR 这类不进批的改动：在被测提交的干净检出上跑 `full_gate.command`，再
+
+```bash
+python3 scripts/pr-loop/gate_status.py --sha "$(git rev-parse HEAD)"   # 先加 --dry-run 看要发什么
+```
+
+提交要先推上去，标记只能挂在远端有的提交上。核对：`gh api repos/<owner>/<repo>/commits/<sha>/statuses`。
+
 ## 第一天要填 `pr-loop.json`
 
 模板里的 `web/e2e`、`tests`、`lint`、`bash scripts/full_gate.sh` 都是占位，换成自己仓的。
