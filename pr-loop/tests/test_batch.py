@@ -1,0 +1,203 @@
+"""batch.py：临时本地仓 + 本地 bare 远端（insteadOf 把 github.com 地址指过去，不碰 GitHub），gh 用桩。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+import batch
+from conftest import FakeGh, run_git, write_config
+
+REMOTE_URL = "https://github.com/acme/demo.git"
+DAY = "2026-12-17"
+BRANCH = f"batch/{DAY}-1"
+GATE_SH = """\
+if [ -e skip-results ]; then exit 0; fi
+printf '{"sha": "%s", "dirty": false, "exit_code": 0, "gates": [{"name": "tests", "ok": true}, {"name": "lint", "ok": true}]}' \\
+  "$PR_LOOP_SHA" > "$PR_LOOP_RESULTS"
+"""
+
+
+class World:
+    """work 是本地克隆（在 main 上），bare 是它的 origin；PR 分支推到 bare 上，PR 元数据写进假 gh 的状态。"""
+
+    def __init__(self, root: Path, gh: FakeGh, **config: object) -> None:
+        self.root, self.gh, self.prs = root, gh, {}
+        self.bare = root / "remote.git"
+        run_git(root, "init", "--quiet", "--bare", str(self.bare))
+        run_git(root, "config", "--global", f"url.{self.bare}.insteadOf", REMOTE_URL)
+        self.work = root / "work"
+        self.work.mkdir()
+        run_git(self.work, "init", "--quiet")
+        run_git(self.work, "remote", "add", "origin", REMOTE_URL)
+        write_config(self.work / "pr-loop.json", full_gate={"command": "bash gate.sh", "results": ".pr-loop/r.json"},
+                     **config)
+        self.commit({"gate.sh": GATE_SH, ".gitignore": ".pr-loop/\n", "shared.txt": "base\n", "other.txt": "base\n"})
+        run_git(self.work, "push", "--quiet", "origin", "main")
+        self.worktree = root / "batch-wt"
+
+    def commit(self, files: dict[str, str]) -> str:
+        for path, content in files.items():
+            (self.work / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / path).write_text(content)
+        run_git(self.work, "add", "--all")
+        run_git(self.work, "commit", "--quiet", "-m", "change")
+        return run_git(self.work, "rev-parse", "HEAD")
+
+    def pr(self, number: int, files: dict[str, str], start: str = "main") -> str:
+        branch = f"feat-{number}"
+        run_git(self.work, "checkout", "--quiet", "-b", branch, start)
+        sha = self.commit(files)
+        run_git(self.work, "push", "--quiet", "origin", branch)
+        run_git(self.work, "checkout", "--quiet", "main")
+        self.prs[str(number)] = {"number": number, "state": "OPEN", "baseRefName": "main", "headRefName": branch,
+                                 "headRefOid": sha, "isCrossRepository": False, "title": f"PR {number}"}
+        self.gh.update(prs=self.prs)
+        return sha
+
+    def advance_main(self, files: dict[str, str]) -> None:
+        self.commit(files)
+        run_git(self.work, "push", "--quiet", "origin", "main")
+
+    def run(self, *numbers: int, resume: bool = False) -> int:
+        where = ["--resume", str(self.worktree)] if resume else ["--worktree", str(self.worktree)]
+        return batch.main([*map(str, numbers), "--repo", str(self.work), "--date", DAY, *where])
+
+    def remote_head(self, branch: str) -> str:
+        return run_git(self.bare, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+
+    def remote_batches(self) -> str:
+        return run_git(self.bare, "for-each-ref", "refs/heads/batch/")
+
+    def posted_states(self) -> list[str]:
+        calls = self.gh.calls_of("api", "--method", "POST")
+        return [arg.split("=", 1)[1] for call in calls for arg in call if arg.startswith("state=")]
+
+
+@pytest.fixture
+def world(tmp_path: Path, fake_gh: FakeGh) -> World:
+    return World(tmp_path, fake_gh)
+
+
+def is_ancestor(repo: Path, older: str, newer: str) -> bool:
+    return batch.git(repo, "merge-base", "--is-ancestor", older, newer).returncode == 0
+
+
+def test_happy_path_merges_pushes_opens_draft_and_posts(world: World, capsys: pytest.CaptureFixture) -> None:
+    first = world.pr(1, {"src/a.py": "a = 1\n"})
+    second = world.pr(2, {"src/b.py": "b = 1\n"})
+    assert world.run(1, 2) == 0, capsys.readouterr().err
+    head = world.remote_head(BRANCH)
+    assert is_ancestor(world.bare, first, head) and is_ancestor(world.bare, second, head)
+    assert run_git(world.worktree, "rev-parse", "HEAD") == head
+    creates = world.gh.calls_of("pr", "create")
+    assert len(creates) == 1 and "--draft" in creates[0]
+    assert "chore(batch): merge batch/2026-12-17-1 (#1 #2)" in creates[0]
+    assert world.posted_states() == ["success"]
+    assert not any(call[:2] == ["pr", "merge"] for call in world.gh.calls())
+    assert run_git(world.work, "rev-parse", "--abbrev-ref", "HEAD") == "main"   # 当前工作树不动
+    assert "==== 批次摘要 ====" in capsys.readouterr().out
+
+
+def test_draft_unsupported_falls_back_to_wip_title(world: World) -> None:
+    world.gh.update(draft_unsupported=True)
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 0
+    creates = world.gh.calls_of("pr", "create")
+    assert len(creates) == 2 and "--draft" not in creates[1]
+    assert any(arg.startswith("[WIP] chore(batch)") for arg in creates[1])
+
+
+def test_preview_lists_every_conflict_once_and_creates_nothing(world: World, capsys: pytest.CaptureFixture) -> None:
+    world.pr(1, {"shared.txt": "one\n"})
+    world.pr(2, {"shared.txt": "two\n"})
+    world.pr(3, {"other.txt": "three\n"})
+    world.pr(4, {"src/clean.py": "c = 1\n"})
+    world.advance_main({"other.txt": "main moved\n"})
+    assert world.run(1, 2, 3, 4) == 3
+    err = capsys.readouterr().err
+    assert "2 个 PR 会冲突" in err
+    assert "#2 feat-2" in err and "只跟批里排在它前面的 PR 冲突" in err and "shared.txt" in err
+    assert "#3 feat-3" in err and "跟起点冲突" in err and "other.txt" in err
+    assert "#1 feat-1" not in err and "#4 feat-4" not in err
+    assert world.remote_batches() == "" and run_git(world.work, "for-each-ref", "refs/heads/batch/") == ""
+    assert not world.worktree.exists()
+    assert world.gh.calls_of("pr", "create") == []
+
+
+def test_high_risk_pr_is_refused_before_anything_is_created(world: World, capsys: pytest.CaptureFixture) -> None:
+    world.pr(1, {"src/big.py": "".join(f"v{i} = {i}\n" for i in range(30))})
+    assert world.run(1) == 2
+    assert "高风险档" in capsys.readouterr().err
+    assert world.remote_batches() == "" and not world.worktree.exists()
+
+
+def test_rules_come_from_origin_main_not_from_the_pr(world: World, capsys: pytest.CaptureFixture) -> None:
+    loosened = json.loads((world.work / "pr-loop.json").read_text())
+    loosened["high_risk_code_lines"] = 10000
+    world.pr(1, {"pr-loop.json": json.dumps(loosened), "src/big.py": "".join(f"v{i} = {i}\n" for i in range(30))})
+    assert world.run(1) == 2
+    assert "高风险档" in capsys.readouterr().err
+
+
+def test_head_mismatch_stops_in_preflight(world: World, capsys: pytest.CaptureFixture) -> None:
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    world.prs["1"]["headRefOid"] = "f" * 40
+    world.gh.update(prs=world.prs)
+    assert world.run(1) == 2
+    assert "头对不上" in capsys.readouterr().err
+    assert world.remote_batches() == ""
+
+
+def test_pre_command_failure_stops_before_gate_then_resume_finishes(tmp_path: Path, fake_gh: FakeGh,
+                                                                    capsys: pytest.CaptureFixture) -> None:
+    world = World(tmp_path, fake_gh, batch_pre_commands=["test -f pre-ok"])
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 4
+    assert world.posted_states() == [] and not (world.worktree / ".pr-loop/r.json").exists()
+    (world.worktree / "pre-ok").write_text("")
+    assert world.run(1, resume=True) == 0, capsys.readouterr().err
+    assert "已在批次里，跳过" in capsys.readouterr().out
+    assert len(world.gh.calls_of("pr", "create")) == 1   # 续跑复用同一个草稿 PR
+    assert world.posted_states() == ["success"]
+
+
+def test_stale_results_are_deleted_before_the_gate(world: World) -> None:
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 0
+    (world.worktree / "skip-results").write_text("")   # 这次门不写结果
+    assert world.run(1, resume=True) == 1
+    assert world.posted_states() == ["success"]         # 第二次什么都没发，不是拿上一次的结果再发一遍
+
+
+def test_never_force_pushes_over_a_moved_remote_branch(world: World, capsys: pytest.CaptureFixture) -> None:
+    world.pr(1, {"src/a.py": "a = 1\n"})
+    assert world.run(1) == 0
+    run_git(world.work, "checkout", "--quiet", "-b", "rogue", "main")
+    rogue = world.commit({"rogue.txt": "x\n"})
+    run_git(world.work, "push", "--quiet", "--force", "origin", f"rogue:refs/heads/{BRANCH}")
+    assert world.run(1, resume=True) == 4
+    assert "不 force" in capsys.readouterr().err
+    assert world.remote_head(BRANCH) == rogue
+
+
+def test_real_merge_conflict_stops_mid_merge_for_a_human(world: World) -> None:
+    first = world.pr(1, {"shared.txt": "one\n"})
+    second = world.pr(2, {"shared.txt": "two\n"})
+    run_git(world.work, "fetch", "--quiet", "origin")
+    run_git(world.work, "worktree", "add", "--quiet", "-b", BRANCH, str(world.worktree), "origin/main")
+    config = batch.pr_loop_config.load(world.work / "pr-loop.json")
+    prs = (batch.PullRequest(1, "feat-1", first, "PR 1", "standard", ""),
+           batch.PullRequest(2, "feat-2", second, "PR 2", "standard", ""))
+    with pytest.raises(batch.Stop) as raised:
+        batch.merge_prs(batch.Batch(world.worktree, BRANCH, "acme/demo", config, prs), [1, 2])
+    assert raised.value.code == 3 and "shared.txt" in str(raised.value) and "--resume" in str(raised.value)
+    assert batch.git(world.worktree, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0
+
+
+@pytest.mark.parametrize("argv", [["1", "1"], ["1", "--resume", "x", "--worktree", "y"], ["1", "--date", "17-12-2026"]])
+def test_usage_errors_exit_2(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        batch.main(argv)
+    assert raised.value.code == 2
