@@ -37,11 +37,14 @@ experts: [{role?, agentType?, lens}] —— 每个元素必须有 lens，且 rol
     不会重新读盘（2026-09-02 实证：一次 run 白烧 46 分钟 / 5.23M token 才发现四个参数全被吞）。
     开场 log 会打 \`expert-panel v<版本>\`；**看不到这一行就是在跑旧版**。
   cheapVerify（默认 true）——首轮 skeptic 走 sonnet + effort:'low' 只做**分诊**；
-    例外：decisionImpact=DECISIVE 的 claim 不走分诊、首票直接上满配（分诊防得住假阳性、
+    例外：decisionImpact=DECISIVE 的 claim 不走分诊、首票直接上满配 opus（分诊防得住假阳性、
     防不住假阴性，而 2026-09-02 实测 claim 判杀率 24% / 自评 HIGH 占 96%，口子不小）。
-    它举手判 REFUTED 才追派 ESCALATE_QUORUM 张满配票复核，且**最终裁决只看满配票**
+    它举手判 REFUTED 才追派 ESCALATE_QUORUM 张满配票（opus）复核，且**最终裁决只看满配票**
     （分诊票不参与判杀，所以低配的误判权重为零，只影响"要不要花钱复核"）。
-    传 false 回到全满配。·
+    传 false 回到全满配（每个 skeptic 都是 opus）。·
+  型号分档（估成本看这里）：只有分诊票是 sonnet + effort:'low'；其余每个 agent —— 专家
+    （含传了 agentType 的，显式型号盖过该 agent 定义里的默认型号）、满配验证票、critic、综合 ——
+    一律显式 opus。所以多一个专家、多一轮深挖、多一张满配票，都按 opus 计价。·
   leanPrompts（默认 true）——超长的 question / context / evidence / 反证理由在下游
     prompt 里按字数截断并显式标注；≤ 阈值的原样不动。传 false 关掉。·
   depth / maxRounds（多轮深挖）· confidential（禁 web 通道）· budgetFloor · generic。
@@ -60,10 +63,10 @@ star 与它们同源但重排；两者若矛盾以证据为准，别留两个版
   3. chat 里贴 md 全文（他要在对话里直接读到，不是只给路径）。
 为什么必须落盘：上一轮 panel 的对照表只活在 chat 里，session 一关就丢了，隔天要重跑整个 panel 重建。`,
   phases: [
-    { title: 'Panel', detail: 'N 个专家并发，各自证据门控产出结构化意见 + 决策影响分级' },
-    { title: 'Verify', detail: '按决策影响排序取前 K 条：低配分诊票扫一遍，举手的才追派满配票对抗验证' },
-    { title: 'Critic', detail: '漂移校准 + 完整性批判 — 是否偏离决策锚点、还缺什么视角，决定是否再开一轮' },
-    { title: 'Synthesize', detail: '丢弃被驳倒的 claim，合成决策，保留 tension 不压平成共识，并产出 STAR 呈现层' },
+    { title: 'Panel', detail: 'N 个专家并发，各自证据门控产出结构化意见 + 决策影响分级', model: 'opus' },
+    { title: 'Verify', detail: '按决策影响排序取前 K 条：sonnet 低配分诊票扫一遍，举手的才追派 opus 满配票对抗验证（DECISIVE 首票直接 opus）' },
+    { title: 'Critic', detail: '漂移校准 + 完整性批判 — 是否偏离决策锚点、还缺什么视角，决定是否再开一轮', model: 'opus' },
+    { title: 'Synthesize', detail: '丢弃被驳倒的 claim，合成决策，保留 tension 不压平成共识，并产出 STAR 呈现层', model: 'opus' },
   ],
 }
 
@@ -93,7 +96,7 @@ if (!A || typeof A !== 'object') A = {}
 // (2) 未知参数 throw 而不是 warn —— 权衡很清楚：throw 的代价是几秒后重来，
 //     warn 的代价是上面那 46 分钟。且"调用方的意图静默落空"正是本文件通篇在防的病，
 //     对自己的 args 契约不该例外。改契约时**必须同步 bump 版本号和这张表**。
-const SCRIPT_VERSION = '2026-09-04'
+const SCRIPT_VERSION = '2026-12-19'
 const KNOWN_ARGS = new Set([
   'question', 'decision', 'experts', 'generic', 'context', 'evalMode',
   'verifyVotes', 'verifyLow', 'verifyTopK', 'cheapVerify', 'leanPrompts',
@@ -183,10 +186,18 @@ const VERIFY_TOP_K = numArg(A && A.verifyTopK, 3)
 // 都是满配（拿全量 Q+CTX、要实际 grep/web）。绝大多数 skeptic 的结论是 HOLDS ——
 // 用满配去确认"没问题"是最贵的一种确认。改成两档：
 //   分诊票（sonnet + effort:low）只回答"这条有没有明显问题"；
-//   它举手才追派 ESCALATE_QUORUM 张满配票，且**判杀只看满配票**（见 tallyVotes 的 tier 过滤）。
+//   它举手才追派 ESCALATE_QUORUM 张满配票（opus），且**判杀只看满配票**（见 tallyVotes 的 tier 过滤）。
 // 所以低配的误判权重是零：它只能决定"要不要花钱复核"，不能决定"杀不杀"。
+//
+// 型号必须写在每一个 agent() 上：不写 model 的 agent() 不跟主会话走，而是落到本机默认子任务模型
+// （settings.json env 的 CLAUDE_CODE_SUBAGENT_MODEL，本机是 sonnet）。那样满配票和分诊票就是
+// 同一个模型、只差 effort，上面"判杀只看满配票"的分档静默落空，账单上也看不出来。所以：
+//   FULL_OPTS（opus）给分诊票以外的每个 agent() —— 专家、满配验证票、critic、综合；
+//   传了 agentType 的专家也带它：显式型号盖过该 agent 定义 frontmatter 里的默认型号。
+//   cheapVerify=false 时没有分诊档，CHEAP_OPTS 回落到 FULL_OPTS，任何路径都不留隐式型号。
+const FULL_OPTS = { model: 'opus' }
 const CHEAP_VERIFY = !(A && A.cheapVerify === false)
-const CHEAP_OPTS = CHEAP_VERIFY ? { model: 'sonnet', effort: 'low' } : {}
+const CHEAP_OPTS = CHEAP_VERIFY ? { model: 'sonnet', effort: 'low' } : FULL_OPTS
 const BUDGET_FLOOR = numArg(A && A.budgetFloor, 50000)
 const HARD_ROUND_CAP = 12 // runaway 兜底：即使预算充足也不超过这么多轮
 const DEPTH = !!(A && A.depth === true) // 一键深挖：无需手动传 budget 也触发多轮（critic 门控，DEPTH_ROUND_CAP 封顶）
@@ -593,7 +604,7 @@ const CONF_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2, UNVERIFIED: 3 }
 
 // 票分两档（2026-09-02 加，配合 cheapVerify）：
 //   tier='cheap' = 分诊票（sonnet + effort:low），职责只有"要不要花钱复核"；
-//   tier='full'  = 满配票，唯一有表决权的那种。
+//   tier='full'  = 满配票（opus），唯一有表决权的那种。
 // 聚合规则：这条 claim 上只要出现过满配票，就**只用满配票**裁决；一张都没有
 // （= 分诊没举手，从未触发追派）才回落到分诊票。
 // 为什么不让分诊票参与投票：低配模型的假阳性会直接变成误杀，而误杀是本文件历史上最贵的
@@ -687,7 +698,7 @@ refutationStrength=HARD 必须同时填 evidenceRefs（至少 1 条），每条�
 {kind:"file_line", ref:"path/to/file.js:446", value:"那一行的原文"} ｜ {kind:"command", ref:"grep -n foo bar.js", value:"实际输出"} ｜ {kind:"data", ref:"指标名", value:"具体数字"}${CONFIDENTIAL ? '' : ' ｜ {kind:"url", ref:"https://…", value:"页面上的原话"}'}
 填不出就说明你没有硬证据 —— 改判 WEAK 或 UNVERIFIABLE，**不要编造锚点**（编造的 ref 会在复核时被抓出来，代价远大于判 WEAK）。JS 侧只校验字段形状：evidenceRefs 为空且 reason 里也无可核验锚点的"自称 HARD"，会被自动降为 WEAK。
 ⚠️ 上面「已知上下文」里的内容是本次 run 的既定事实，不要把"我无法独立证实这个上下文"当作反证。${CONFIDENTIAL ? '\n⚠️ 本次为保密 run：禁用 WebSearch/WebFetch，查不了就判 UNVERIFIABLE，不要走外部检索。' : ''}`,
-  { label: `verify${cheap ? '·分诊' : ''}:${res.exp.agentType}#r${round}`, phase: 'Verify', schema: VERDICT_SCHEMA, ...(cheap ? CHEAP_OPTS : {}) }
+  { label: `verify${cheap ? '·分诊' : ''}:${res.exp.agentType}#r${round}`, phase: 'Verify', schema: VERDICT_SCHEMA, ...(cheap ? CHEAP_OPTS : FULL_OPTS) }
   // claim / tier 放最后：防 skeptic 万一回带同名字段把锚点或票档覆盖掉
 ).then(v => ({ ...v, claim: c.claim, tier: cheap ? 'cheap' : 'full' }))
 
@@ -700,7 +711,7 @@ async function runRound(roundExperts, round) {
     // stage 1：专家并发产出（pipeline 本身不串行，每个专家独立跑）
     (exp, _orig, i) => {
       const roleName = exp.agentType || exp.role || '专家'
-      const opts = { label: `panel:${roleName}#r${round}`, phase: 'Panel', schema: EXPERT_SCHEMA }
+      const opts = { label: `panel:${roleName}#r${round}`, phase: 'Panel', schema: EXPERT_SCHEMA, ...FULL_OPTS }
       // 只有调用方 cast 的合法注册名才传 agentType；critic 生成的靠 prompt 扮演，避免非法 type 被静默吞掉
       if (exp.agentType) opts.agentType = exp.agentType
       return agent(
@@ -902,7 +913,7 @@ ${JSON.stringify(allResults.filter(r => r.round < round).map(r => ({ expert: r.e
 2. 宁缺毋滥：只有当新增专家能带来「目前完全没有的」边际信息时才 complete=false。重复已覆盖的视角 = 为多而多 = 禁止。
 3. 若覆盖已足够，complete=true，nextExperts 留空。
 4. nextExperts 里每个角色必须对应一个具体 gap，lens 写清这一轮要它专门挖什么，**且要能说清它挖到的东西会怎么影响那个板**。${CONFIDENTIAL_NOTE}`,
-    { label: `critic#r${round}`, phase: 'Critic', schema: CRITIC_SCHEMA }
+    { label: `critic#r${round}`, phase: 'Critic', schema: CRITIC_SCHEMA, ...FULL_OPTS }
   )
 
   if (critic && critic.drift && critic.drift !== 'ON_TARGET') {
@@ -1044,7 +1055,7 @@ ${VOTES === 1 ? `7. 本次 verifyVotes=1（基础档${CHEAP_VERIFY ? '，且首�
 7. **order 给时间档**（今天 / 本周 / 有空），并优先安排"一个动作同时解决多个问题"的那些。
 8. **headline 要能单独拎出来当结论用**，不依赖上下文。
 9. star 与 decision 不得互相矛盾。两者结论不一致时，以证据为准并同时改，不要留下两个版本的答案。${CONFIDENTIAL_NOTE}`,
-  { label: 'synthesize', phase: 'Synthesize', schema: SYNTH_SCHEMA }
+  { label: 'synthesize', phase: 'Synthesize', schema: SYNTH_SCHEMA, ...FULL_OPTS }
 )
 
 // ───────────────────────── runRecord：紧凑可落盘的一行元数据 ─────────────────────────
@@ -1130,7 +1141,7 @@ const runRecord = {
   escalationVotes,             // 追派出去的额外 skeptic 票数（成本核算）
   verifySpawned,               // 实际派出的 skeptic 总数（出口闸的分子）
   cheapSpawned,                // 其中低配分诊票 —— 这一项越高，本次省得越多
-  fullSpawned,                 // 其中满配票（首轮 cheapVerify=false 的票 + 全部追派复核票）
+  fullSpawned,                 // 其中满配票（opus）：DECISIVE 首票 + cheapVerify=false 时的全部首轮票 + 全部追派复核票
   cheapVerify: CHEAP_VERIFY,
   leanPrompts: LEAN,
   verifyTopK: VERIFY_TOP_K || null,
@@ -1188,7 +1199,7 @@ if (triagedClaims > 0) {
   log(`🎚 分级闸：主动跳过 ${triagedClaims} 条 claim 的验证（省下同等数量的 skeptic）。它们在 digest 里标 checkPolicy=TRIAGED —— 没被否定，也**没被确认**，读 decision 时按此打折。放宽办法：verifyTopK 调大或传 0 放开名额上限；confidence=LOW 的非 DECISIVE claim 要验得传 verifyLow:true。注意 decisionImpact=CONTEXT 一档**不可放开**，它按定义就是"任何结果都不改变任何决定"。`)
 }
 if (CHEAP_VERIFY) {
-  log(`💰 双档验证：分诊票 ${cheapSpawned} 张（sonnet/low，只提名不表决）+ 满配复核票 ${fullSpawned} 张。满配占比 ${verifySpawned ? Math.round(fullSpawned / verifySpawned * 100) : 0}%。`)
+  log(`💰 双档验证：分诊票 ${cheapSpawned} 张（sonnet/low，只提名不表决）+ 满配票 ${fullSpawned} 张（opus，DECISIVE 首票 + 追派复核票）。满配占比 ${verifySpawned ? Math.round(fullSpawned / verifySpawned * 100) : 0}%。`)
 }
 if (driftFlags.length) {
   log(`🧭 漂移记录：${driftFlags.map(d => `r${d.round}=${d.drift}`).join(' ')} —— 本次讨论至少一度偏离过决策锚点，synthesize 已收到这份记录并被要求在 decision 里说明。`)
