@@ -96,6 +96,7 @@ expect_deny  "R5 大写 PIPESTATUS 不豁免"       "pytest | tail -3; echo \${P
 expect_deny  "R5 双引号里的 \$? 是 live"       "pytest | head -5; echo \"rc=\$?\""                  "管道"
 expect_deny  "R5 \$? 在 && 之后"               "git status --short | head -10 && echo \$?"         "管道"
 expect_deny  "R5 管道断行续写"                 $'pytest -q |\n  tail -3; echo $?'                  "管道"
+expect_deny  "R5 here-string 之后换行的管道"    $'cat <<< x\npytest -q | tail -3; echo $?'          "管道末段 tail"
 expect_deny  "R5 括号包住的管道"               "(uv run pytest 2>&1 | tail -15); echo \"exit: \$?\"" "管道"
 expect_deny  "R5 命令替换包住的管道"           "x=\$(pytest | tail -3); echo \$?"                   "管道"
 expect_deny  "R5 deny 文案点名末段"            "pytest -q | tail -3; echo \$?"                     "管道末段 tail"
@@ -185,6 +186,7 @@ expect_deny  "R8 && 之后"                      "df -h && docker image prune -a
 expect_deny  "R8 | 之后"                       "yes | docker system prune -a"                       "命中 docker system prune -a"
 expect_deny  "R8 | xargs docker rmi"           "docker images -q | xargs -n 1 docker rmi"           "命中 docker rmi"
 expect_deny  "R8 换行分隔的第二行"             $'df -h\ndocker builder prune -a -f'                 "命中 docker builder prune -a"
+expect_deny  "R8 here-string 之后换行"          $'cat <<< x\ndocker system prune -af'               "命中 docker system prune -a"
 expect_deny  "R8 反斜杠续行"                   $'docker builder prune \\\n  --all -f'               "命中 docker builder prune -a"
 expect_deny  "R8 env 赋值前缀"                 "DOCKER_HOST=unix:///var/run/docker.sock docker image prune -af" "命中 docker image prune -a"
 expect_deny  "R8 --context xxx"                "docker --context colima image prune -a -f"          "命中 docker image prune -a"
@@ -263,6 +265,13 @@ expect_allow "R9 fetch --force 不碰远端"       "git fetch --force origin"
 expect_allow "R9 grep 参数里的字样"            "grep -rn \"git push --force\" /Users/colar/x/docs"
 expect_allow "R9 echo 未加引号也只是参数"      "echo git push --force"
 expect_allow "R9 heredoc 正文里"               $'cat > /Users/colar/x/AGENTS.md <<\'EOF\'\n禁止 git push --force 与 git commit --no-verify\nEOF\necho done'
+expect_deny  "R9 here-string 之后换行"          $'cat <<< x\ngit push --force origin feat/x'        "命中 git push --force"
+expect_deny  "R9 here-string 之后同一行（对照）" "cat <<< x; git push --force origin feat/x"          "命中 git push --force"
+expect_deny  "R9 here-string 的词是反引号替换"  "cat <<< \`git push --force origin feat/x\`"         "命中 git push --force"
+expect_deny  "R9 here-string 与 heredoc 混用，定界符之后" $'cat <<< x <<\'EOF\'\n正文\nEOF\ngit push --force origin feat/x' "命中 git push --force"
+expect_allow "R9 here-string 之后真 heredoc 的正文里" $'cat <<< x\ncat > /Users/colar/x/AGENTS.md <<\'EOF\'\ngit push --force origin feat/x\nEOF\necho done'
+expect_allow "R9 here-string 的词只是字面量"    "cat <<< \"git push --force\""
+expect_allow "R9 here-string 的词不是旗标"      "git commit -m x <<< --no-verify"
 expect_allow "R9 --help"                       "git push --force --help"
 
 # ---- 规则 9（续）：换钩子目录 core.hooksPath 同属跳钩子，push --mirror 同属强推 ----
@@ -343,6 +352,7 @@ expect_deny  "R10 赋值前缀 + && 之后"           "cd /Users/colar/x && PYTH
 expect_deny  "R10 wt run 包着"                  "wt run fab-line .venv/bin/python -m pytest -n auto api/tests" "命中 pytest -n auto"
 expect_deny  "R10 uv run 包着"                  "uv run pytest -n 8"                                        "命中 pytest -n 8"
 expect_deny  "R10 bash -c 包着"                 "bash -c 'pytest -n auto tests'"                             "命中 pytest -n auto"
+expect_deny  "R10 here-string 之后换行"         $'cat <<< x\npytest -n auto api/tests'                       "命中 pytest -n auto"
 expect_allow "R10 已走槽"                       "python3 /Users/colar/Desktop/colar-agents/scripts/heavy_slot.py run --priority gate --label x -- pytest -n auto api/tests"
 expect_allow "R10 已走槽（.venv python 起槽）"  "/Users/colar/x/.venv/bin/python /Users/colar/Desktop/colar-agents/scripts/heavy_slot.py run -- /Users/colar/x/.venv/bin/python -m pytest -n 6"
 expect_allow "R10 -n 1 是串行"                  "pytest -n 1 api/tests/test_x.py"

@@ -12,6 +12,7 @@
   - 命令词前的 VAR=… 赋值、if / do / ! 等保留字、sudo / env / xargs / nice / timeout 包装都跳过；
     赋值词收进集合交给 leaf（放行前缀 ALLOW_*=1 就靠它，也认 sudo / env 之后的赋值）
   - ssh host '…' 是远端命令、用变量间接调用（d=docker; $d rmi x）都不检查
+  - <<< 是 here-string：它和紧跟的那一个词是 stdin 内容，不进词列表；没有正文，后面的行照常切
 
 另一个入口 split_segments_detail(cmd)：同一套切词，但每段多带「每词是否含引号字符、每词的会展开文本、
 与前一段之间的结束符」，给要区分 '$?' 与 $?、要认管道邻接关系的判定器用（pipe_status_check.py）。
@@ -74,6 +75,7 @@ def split_segments_detail(cmd):
     segments, words, quoted, live = [], [], [], []
     word, live_word = [], []
     has_word = word_quoted = False
+    drop_next_word = False   # 刚读过 <<<，它的那个词还没读完
     pending_sep = ""   # 上一段的结束符，也就是下一个非空段的 sep_before
     heredocs = []
     i, n = 0, len(cmd)
@@ -86,16 +88,19 @@ def split_segments_detail(cmd):
         word_quoted = word_quoted or protected
 
     def end_word():
-        nonlocal word, live_word, has_word, word_quoted
-        if has_word:
+        nonlocal word, live_word, has_word, word_quoted, drop_next_word
+        if has_word and drop_next_word:
+            drop_next_word = False
+        elif has_word:
             words.append("".join(word))
             quoted.append(word_quoted)
             live.append("".join(live_word))
         word, live_word, has_word, word_quoted = [], [], False, False
 
     def end_segment(terminator):
-        nonlocal words, quoted, live, pending_sep
+        nonlocal words, quoted, live, pending_sep, drop_next_word
         end_word()
+        drop_next_word = False   # <<< $(cmd) 的词是空的：标记带进下一段会吞掉 cmd 的命令词
         if words:
             segments.append(Segment(words, quoted, live, pending_sep))
             pending_sep = terminator
@@ -142,7 +147,11 @@ def split_segments_detail(cmd):
         elif c in " \t":
             end_word()
             i += 1
-        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
+        elif cmd.startswith("<<<", i):   # 必须排在 << 前面，否则会被当成 heredoc
+            end_word()
+            drop_next_word = True
+            i += 3
+        elif cmd.startswith("<<", i):
             end_word()
             j = i + 2
             strip_tabs = j < n and cmd[j] == "-"
