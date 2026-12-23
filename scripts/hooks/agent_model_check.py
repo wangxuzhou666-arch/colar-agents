@@ -128,7 +128,8 @@ def workflow_block_message(tool_input, cwd):
         "改法：在上面每一处调用的 options 里直接写上 model 再重发（脚本在文件里就改文件），例如 "
         "agent(prompt, { label, model: 'opus' }) —— 落实 / 实现类的活写 opus（SOUL「模型分工」）；"
         "要别的模型就显式写出来，写了任何值都放行。",
-        "看不出 = options 是函数参数或外面来的值、三元 / if 有一支没写、agent 被当成值传出去；同样在那次调用里补 model。"
+        "看不出 = options 是函数参数或外面来的值、三元 / if 有一支没写、生成 options 的函数有一条路没 return、"
+        "agent 被当成值传出去；同样在那次调用里补 model。"
         "meta.phases 里的 model 只是标签，不算。",
         "免检（不写也放行）：agentType 写明是 %s。" % EXEMPT_TEXT))
 

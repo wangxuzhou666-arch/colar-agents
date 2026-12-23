@@ -14,7 +14,7 @@
 #         script 和 name 同时给 · 子 workflow · 子 agent 里发起
 #   O 组（Workflow，输入看不懂 → 放行且零输出）：缺字段 · 类型不对 · 文件读不到 · 名字找不到 · 脚本语法不完整 · stdin 坏掉
 #   J 组：直接跑判定器，坏输入要自己 exit 0 且零输出，不能靠崩溃蒙混（.sh 把崩溃也当放行）
-#   T 组：73KB 脚本的耗时
+#   T 组：耗时 —— 73KB 脚本 · 同一个变量有条件地重新赋值 42 次
 #   F 组（.sh 自己）：没有 python3 · 判定器文件缺失 · 判定器崩溃 → 放行且零输出；locale 不是 UTF-8 时照样拦
 #
 # 跑法：bash scripts/hooks/tests/test_agent_model_guard.sh（要 bash ≥ 5）
@@ -30,6 +30,9 @@
 #   作用域：形参 · 解构与别名 · 剩余参数 · 默认值 · for / for await · 遮挡取最外层 · 没给初值
 #   求值：三元 / 逻辑只看一支 · 展开 · 简写 / 引号 / 算出来的键 · 先后覆盖 · opts.model = … 的三个条件 · 函数返回值 ·
 #     Object.assign / freeze · 属性与下标 · undefined / null / 空白算写了
+#     （2026-12-22 换成不动点求值后，求值部分另做了 79 个变异：77 个被杀，剩下 2 个不改变判定 —— solved 只管速度，
+#     to_fixpoint 里的 known | 只是兜底。下面这行「语句」和自引用、|| ?? 跳过空值、按支判定、数组元素都在这 79 个里）
+#   语句：if 缺 else · switch 的 default / 贯穿 / break · 循环有没有尽头 · try / catch / finally · 带标签的 break · 死代码
 #   判定：第几个参数 · agent( 与 x.agent( / 键名 / 方法名 / 同名局部变量 · 别名 · typeof · 免检 agentType 只要有一支算数
 #
 # 写法上的注意：判断退出码一律不走管道（管道后取 $? 既脆也会被 bash_pitfall_guard 拦）。
@@ -694,6 +697,186 @@ e.model = 'opus'
 agent('e', e)
 JS
 
+red "W25 红：options 自己补默认值（X.model = X.model || …），以形参为底；别处漏写的照样点名" "7" <<'JS'
+const run = (prompt, opts = {}) => {
+  opts.model = opts.model || 'opus'
+  return agent(prompt, opts)
+}
+await run('plan', { label: 'plan' })
+await agent('find bugs', { label: 'find' })
+JS
+green "W25 绿：自己补默认值，以循环变量 / JSON.parse / 形参原样返回为底" <<'JS'
+for (const job of JOBS) { job.model = job.model || 'opus'; agent('a', job) }
+const cfg = JSON.parse(args); cfg.model = cfg.model ?? 'opus'
+agent('b', cfg)
+const withDefaults = o => { o.model = o.model || 'opus'; return o }
+agent('c', withDefaults({ label: 'c' }))
+const typed = (prompt, opts) => { opts.agentType = opts.agentType ?? 'Plan'; return agent(prompt, { ...opts, model: 'opus' }) }
+JS
+red "W25 红：只给 agentType 补默认值，model 还是没写" "2" <<'JS'
+const typed = (prompt, opts) => { opts.agentType = opts.agentType ?? 'Plan'; return agent(prompt, opts) }
+JS
+green "W25 绿：递归函数、循环里互相赋值，值绕回自己" <<'JS'
+const pick = n => n ? pick(n - 1) : { model: 'opus' }
+agent('a', pick(3))
+let a = { model: 'opus' }, b = a
+while (more()) { a = { ...b, round: 1 }; b = a; b.effort = 'low'; a.label = 'x'; a = b }
+agent('b', b)
+JS
+red "W25 红：绕回自己的几支里有一支没写 model；永远不返回的函数也看不出" "3 5" <<'JS'
+const pick = n => n > 1 ? pick(n - 1) : n ? { model: 'opus' } : { effort: 'low' }
+agent('a', pick(3))
+const spin = () => spin()
+agent('b', { label: 'b', ...spin() })
+JS
+red "W25 红：两个函数互相调用，先问哪个都要看全" "4 5" <<'JS'
+const plan = n => n ? work(n - 1) : { effort: 'low' }
+const work = n => n ? plan(n - 1) : { model: 'opus' }
+agent('a', plan(3))
+agent('b', work(3))
+JS
+
+green "W26 绿：|| 和 ?? 左边的空值会被跳过，不会成为结果" <<'JS'
+const FULL = { model: 'opus' }
+const requested = args?.cheap ? 'haiku' : null
+agent('a', { model: requested ?? 'opus' })
+agent('b', { model: (cheap ? 'haiku' : undefined) || 'opus' })
+agent('c', { model: (cheap ? 'haiku' : '') || 'opus' })
+const run = ({ model = null } = {}) => agent('d', { model: model || 'opus' })
+let model = null
+if (deep) model = 'opus'
+agent('e', { model: model || null || 'haiku' })
+let given = null, later
+if (deep) { given = { model: 'haiku' }; later = { model: 'haiku' } }
+agent('f', given || FULL)
+agent('g', later ?? FULL)
+agent('h', { label: 'h', ...(false || FULL) })
+agent('i', { model: requested && 'haiku' || 'opus' })
+let tier
+if (deep) tier = 'opus'; else tier = 'haiku'
+agent('j', { model: tier })
+JS
+red "W26 红：最后一个操作数是空的；?? 不跳过空串；|| 不跳过空白串；&& 不跳过空值；追不到的形参不算空" "3 4 5 6 7 8" <<'JS'
+const requested = args?.cheap ? 'haiku' : null
+agent('a', { model: 'haiku' && requested })
+agent('b', { model: args.model ?? null })
+agent('c', { model: '' ?? 'opus' })
+agent('d', { model: '  ' || 'opus' })
+agent('e', { model: null && 'opus' })
+const run = (prompt, opts) => agent(prompt, opts || { model: 'opus' })
+JS
+
+green "W27 绿：每一支要么写了 model，要么是免检 agentType" <<'JS'
+const SCOUT = { agentType: 'Explore', effort: 'low' }
+const WORKER = { model: 'opus', isolation: 'worktree' }
+const TIER = { scout: SCOUT, judge: WORKER }
+agent('a', { label: 'a', ...(readonly ? SCOUT : WORKER) })
+agent('b', { label: 'b', ...TIER[kind] })
+agent('c', readonly ? SCOUT : WORKER)
+JS
+red "W27 红：有一支两样都没有；两样分在两次互不相干的选择里，可能都落空" "4 5 6" <<'JS'
+const SCOUT = { agentType: 'Explore' }, WORKER = { model: 'opus' }
+const TIER = { scout: SCOUT, judge: WORKER, plan: { agentType: 'Plan' } }
+agent('a', { label: 'a', ...TIER[kind] })
+agent('b', { ...(readonly ? SCOUT : {}), ...(hard ? WORKER : {}) })
+agent('c', { ...(readonly ? SCOUT : WORKER), agentType: 'Plan' })
+JS
+
+red "W28 红：生成 options 的函数可能走到末尾没 return" "6 8 10 12 14 16 18 20 22 24 26 28" <<'JS'
+const byKind = kind => {
+  if (kind === 'judge') return { model: 'opus' }
+  if (kind === 'scan') return { model: 'haiku' }
+}
+agent('a', { label: 'a', ...byKind(kind) })
+const bySwitch = kind => { switch (kind) { case 'judge': return { model: 'opus' }; case 'scan': return { model: 'haiku' } } }
+agent('b', bySwitch(kind))
+const byLoop = kind => { for (const tier of TIERS) { if (tier.kind === kind) return { model: 'opus' } } }
+agent('c', byLoop(kind))
+const byBreak = kind => { switch (kind) { case 'scan': break; default: return { model: 'opus' } } }
+agent('d', byBreak(kind))
+function byTry() { try { return { model: 'opus' } } catch { log('failed') } }
+agent('e', byTry())
+const byBare = kind => { if (!kind) return; return { model: 'opus' } }
+agent('f', byBare(kind))
+const byLabel = () => { search: { for (;;) { if (done()) break search; return { model: 'opus' } } } }
+agent('g', byLabel())
+const byEndless = () => { while (true) { if (done()) break; if (ok()) return { model: 'opus' } } }
+agent('h', byEndless())
+const nameOf = kind => { if (kind) return 'opus' }
+agent('i', { model: nameOf(kind) })
+const byThen = kind => { if (kind) { log(kind) } else { return { model: 'opus' } } }
+agent('j', byThen(kind))
+const byOther = kind => { if (kind) { return { model: 'opus' } } else { log(kind) } }
+agent('k', byOther(kind))
+const byAttempt = () => { try { if (ok()) return { model: 'opus' } } catch { return { model: 'haiku' } } }
+agent('l', byAttempt())
+JS
+red "W28 红：带标签的 break 从内层循环跳出外层的 while (true)" "3" <<'JS'
+const byOuter = () => { outer: while (true) { for (const x of XS) { if (x) break outer } if (ok()) return { model: 'opus' } } }
+agent('m', byOuter())
+JS
+green "W28 绿：每条路径都 return 或 throw" <<'JS'
+const byElse = kind => { if (kind === 'a') { return { model: 'opus' } } else if (kind) return { model: 'haiku' }; else throw new Error('x') }
+agent('a', byElse(kind))
+const bySwitch = kind => { switch (kind) { case 'a': case 'b': log('ab'); case cheap ? 1 : 2: return { model: 'opus' }; default: throw new Error(kind) } }
+agent('b', bySwitch(kind))
+const byTry = () => { try { return { model: 'opus' } } catch (e) { return { model: 'haiku' } } finally { log('done') } }
+agent('c', byTry())
+const byFinally = () => { try { log('x') } catch { log('y') } finally { return { model: 'opus' } } }
+agent('d', byFinally())
+const byEndless = () => { while (true) { for (const x of XS) { if (x) break } if (ok()) return { model: 'opus' } } }
+agent('e', byEndless())
+const byRetry = () => { for (let i = 0; ; i++) { if (ok(i)) return { model: 'opus' }; else continue } }
+agent('f', byRetry())
+const byBlock = () => { const a = 1, f = () => { log(a) }; function g() {} class K { m() {} } { return { model: 'opus' } } }
+agent('g', byBlock())
+const byLabel = () => { outer: for (;;) { switch (next()) { case 1: continue outer; default: break }
+  return { model: 'opus' } } }
+agent('h', byLabel())
+const byDead = kind => { switch (kind) { case 'a': return { model: 'opus' }; break; default: { return { model: 'haiku' }; log('never') } } }
+agent('j', byDead(kind))
+const byContinue = () => { for (;;) { if (busy()) { continue } else { return { model: 'opus' } } break } }
+agent('k', byContinue())
+const fail = message => { throw new Error(message) }
+agent('i', TIERS_BY_KIND[kind] ? { model: 'opus' } : fail('unknown kind'))
+JS
+
+green "W29 绿：常量数组按下标取，每一项都写了 model" <<'JS'
+const LADDER = [{ model: 'haiku', effort: 'low' }, { model: 'opus', effort: 'high' }]
+for (let i = 0; i < LADDER.length; i++) agent('a', { label: `try-${i}`, ...LADDER[i] })
+agent('b', LADDER[0])
+const LONGER = [...LADDER, { model: 'opus', effort: 'max' }]
+agent('c', LONGER[Math.min(round, LONGER.length - 1)])
+JS
+red "W29 红：数组里有一项没写，或者有看不到的项（展开外面的、push、按下标赋值）；空数组" "3 5 7 9 11 13 15" <<'JS'
+const LADDER = [{ model: 'haiku' }, { effort: 'high' }]
+agent('a', LADDER[i])
+const GIVEN = [...args.tiers, { model: 'opus' }]
+agent('b', GIVEN[i])
+const PUSHED = [{ model: 'opus' }]; PUSHED.push({ model: 'haiku' }, { effort: 'low' })
+agent('c', PUSHED[i])
+const PATCHED = [{ model: 'opus' }]; PATCHED[1] = { effort: 'low' }
+agent('d', PATCHED[i])
+const EMPTY = []
+agent('e', EMPTY[i])
+const MAYBE = []; if (deep) MAYBE[0] = { model: 'opus' }
+agent('f', MAYBE[i])
+const one = { label: 'g' }; one[key] = { model: 'opus' }
+agent('g', one)
+JS
+green "W29 绿：对象表逐项补上的，每一项都写了 model；X['model'] = … 等于 X.model = …" <<'JS'
+const TIERS = {}
+TIERS.cheap = { model: 'haiku' }
+TIERS['full'] = { model: 'opus' }
+agent('a', TIERS[tier])
+const run = (prompt, opts) => { opts['model'] = 'opus'; return agent(prompt, opts) }
+JS
+red "W29 红：对象表里有看不到的项" "3 4" <<'JS'
+const TIERS = { ...args.tiers, full: { model: 'opus' } }
+agent('a', TIERS[tier])
+const run = (prompt, tiers) => { tiers.full = { model: 'opus' }; return agent(prompt, tiers[tier]) }
+JS
+
 # ============ S 组：要查的脚本从哪来 ============
 
 PANEL="$HERE/../../../workflows/expert-panel.js"
@@ -771,6 +954,17 @@ await workflow('no-such-workflow')
 JS
 
 js <<'JS'
+const run = (prompt, opts) => { opts.model = opts.model || 'opus'; return agent(prompt, opts) }
+JS
+cp "$TMP/s.js" "$TMP/defaults.js"
+js <<JS
+await workflow({ scriptPath: '$TMP/defaults.js' })
+agent('x')
+JS
+wf_payload script=@"$TMP/s.js"
+want_lines "S9 子 workflow 里 options 自己补默认值，主脚本照查" "3"
+
+js <<'JS'
 agent('x')
 JS
 WF_CALLER=a0000000000000001 wf_payload script=@"$TMP/s.js"
@@ -844,6 +1038,14 @@ for raw in '' '{"tool_name": "Agent", "tool_in' '{"tool_name": "Agent\xff"}' '[1
 done
 
 # ============ T 组：耗时（宽松兜底 1000ms）============
+took_ms() { # guard 跑一次 $TMP/p.json 的毫秒数，5 次平均。bash ≥ 5：EPOCHREALTIME 是微秒时间戳
+  local t0 t1
+  t0=${EPOCHREALTIME/./}
+  # 限 CPU 5 秒：判定写坏时可能跑到天荒地老，让用例失败而不是卡住
+  for _ in 1 2 3 4 5; do (ulimit -t 5; HOME="$HOME_DIR" bash "$GUARD" < "$TMP/p.json" > /dev/null 2>&1); done
+  t1=${EPOCHREALTIME/./}
+  echo $(( (t1 - t0) / 5000 ))
+}
 python3 -I -c '
 print("export const meta = { name: \"t\", description: \"t\" }")
 print("const FULL = { model: \"opus\" }")
@@ -857,12 +1059,32 @@ for i in range(200):
     print(stage.format(i=i, filler="long " * 12))' > "$TMP/s.js"
 wf_payload script=@"$TMP/s.js"
 want_silent "T1 $(($(wc -c < "$TMP/s.js") / 1024))KB 脚本、200 个写了 model 的 agent() 放行"
-t0=${EPOCHREALTIME/./}  # bash ≥ 5：微秒时间戳
-for _ in 1 2 3 4 5; do HOME="$HOME_DIR" bash "$GUARD" < "$TMP/p.json" > /dev/null 2>&1; done
-t1=${EPOCHREALTIME/./}
-MS=$(( (t1 - t0) / 5000 ))
+MS=$(took_ms)
 if [ "$MS" -lt 1000 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL[time] T1：${MS}ms"; fi
 echo "   T1 $(($(wc -c < "$TMP/s.js") / 1024))KB 脚本：平均 ${MS}ms/次"
+
+# 每次都读旧值再赋的变量：求值顺序不能把各次赋值的排列都走一遍
+{
+  echo "let state = { round: 0, model: 'haiku' }"
+  echo "while (state.round < 5) {"
+  echo "  const r = await agent('step', { label: 'step', model: state.model })"
+  for i in $(seq 1 40); do echo "  if (r.k$i) state = { ...state, k$i: r.k$i }"; done
+  echo "  if (r.hard) state = { ...state, model: 'opus' }"
+  echo "  state = { ...state, round: state.round + 1 }"
+  echo "}"
+  echo "agent('summarize', state)"
+  echo "agent('report')"
+} | js
+wf_payload script=@"$TMP/s.js"
+MS=$(took_ms)
+if [ "$MS" -lt 1000 ]; then
+  pass=$((pass + 1))
+  want_lines "T2 同一个变量有条件地重新赋值 42 次" "$(grep -c '' "$TMP/s.js")"
+else
+  fail=$((fail + 1))
+  echo "FAIL[time] T2 同一个变量有条件地重新赋值 42 次：${MS}ms"
+fi
+echo "   T2 同一个变量重新赋值 42 次：平均 ${MS}ms/次"
 
 # ============ F 组：python3 缺失、判定器缺失 / 崩溃 → 放行且零输出 ============
 want_quiet() { # $1 标签 · $2 guard 路径 · $3 PATH

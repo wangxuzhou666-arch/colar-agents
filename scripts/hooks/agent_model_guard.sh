@@ -33,9 +33,11 @@
 #     .claude/workflows/，再找 ~/.claude/workflows/（有 CLAUDE_CONFIG_DIR 就用它的），每个目录先认文件名、再认 meta.name。
 #     脚本里写死的 workflow('名字') / workflow({ scriptPath: '…' }) 也查，只往下一层（子 workflow 里不能再起 workflow）。
 #   - 算写了：第二个参数（options）顶层有 model，什么值都行。直接写、简写 { model }，或经同一份脚本里的常量、展开、三元、
-#     || && ??、Object.assign、函数返回值带进来都算，但每一支都得有。const opts = {…} 之后补的 opts.model = … 也算，
-#     条件是自成一句、和声明同一层、在调用之前。
+#     || && ??、数组下标、Object.assign、函数返回值带进来都算，但每一支都得有 model，或者是免检的 agentType。
+#     || 和 ?? 左边的空值会被跳过，不算一支。const opts = {…} 之后补的 opts.model = … 也算，条件是自成一句、和声明同一层、
+#     在调用之前。
 #   - 算没写：没有 options；model 是 undefined / null / 空白；options 从外面来，看不出有没有（函数参数、循环变量、args）；
+#     函数有一条路走到末尾没 return；下标算不出来，而表里有一项没写或看不到；
 #     agent 被当成值用（起别名、map(agent)）。文案让作者就在那次调用里写上 model。
 #   - 免检的 agentType 和 Agent 共用一份名单（agent_model_check.py 的 EXEMPT_TYPES），必须是脚本里写死的字符串。
 #   - 不算数的：meta.phases[].model（只是标签）；字符串、模板文字、注释、正则里的 agent( 和 model:（${…} 里是代码，照算）；
@@ -64,14 +66,18 @@
 #     {scriptPath, resumeFromRunId} 3。
 #   - name 的查找顺序照官方文档（code.claude.com/docs/en/workflows）。script 和 name 同时给时谁生效，文档没写，所以两份都查。
 #   - 切词拿 1184 份真实 .js 和 acorn 对过，正则、字符串、标识符的位置零差异（/ 是正则还是除号最容易判错）。
-#   - 73KB 脚本约 70ms/次，含 python 启动。
+#   - 73KB 脚本约 70ms/次，含 python 启动；同一个变量有条件地重新赋值 42 次，约 40ms。
+#   - 求值拿随机生成的 1.2 万份脚本和 node 真跑的结果对过：没有别名改写时零漏拦（2026-12-22）。
+#   - 语句切分（函数能不能走到末尾）在 1500 份真实 .js 的 3.4 万个函数体上零崩溃、零错位（2026-12-22）。
 #   - 这半边还没做 live 探针（写的时候 matcher 只接了 Agent），tool_name 叫 Workflow 是从 transcript 的 tool_use 看来的。
 #
 # 已知边界：
 #   - 只管写没写，不管运行时的值：model: args.x 这次没传就是 undefined，照样放行。
 #   - 看不到所以放行：插件（plugin:名字）和内置的 workflow，没有文件可读；workflow(变量) 起的子 workflow；globalThis.agent(；
 #     括号或引号不配对的脚本（本来就起不来）。用户自己敲 /名字 起的 workflow 过不过 PreToolUse，没验证。
-#   - 会误拦：不跟条件分支，let opts 或 opts.model 在 if / else 两支里各赋一次值也算看不出。在那次调用里写上 model 就过。
+#   - 会误拦：不跟条件分支，let opts 或 opts.model 在 if / else 两支里各赋一次值也算看不出。opts.model ??= …
+#     和 ||= 也不认，要写成 opts.model = opts.model ?? …。在那次调用里写上 model 就过。
+#   - 会漏：同一个对象有两个名字（const b = a），通过其中一个把 model 改空，另一个名字看不出来。
 #   - 续跑（scriptPath + resumeFromRunId）照样查：给旧脚本补 model 等于改了那次调用，从它起缓存作废、重新跑。
 #   - SendMessage 续派沿用原 agent 的模型，不归本 hook 管。
 #

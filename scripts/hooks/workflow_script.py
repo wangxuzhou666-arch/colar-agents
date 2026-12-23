@@ -7,9 +7,12 @@
   作用域  const / let / var / function / 形参 / catch / for 头里声明的名字，各归各的范围：
           两处同名的 opts 不会串，被形参遮住的常量也不会冒充
   求值    只追 options 那个表达式可能取到的值：对象字面量、同一份脚本里的常量和它的属性、展开、
-          三元与 || ?? &&（每一支都算）、X.model = …、同脚本函数的返回值、Object.assign / Object.freeze
+          三元与 || ?? &&（每一支都算）、X.model = …、常量数组的元素、同脚本函数的返回值、
+          Object.assign / Object.freeze
+  不动点  值会绕回自己（o = { ...o, … }、递归函数），见 to_fixpoint
 括号、引号不配对抛 ScriptSyntaxError：这种脚本 Claude Code 自己也会拒绝启动。
 """
+import functools
 import re
 from typing import NamedTuple
 
@@ -40,6 +43,8 @@ OBJECT_KEYWORDS = frozenset(
 CONTROL_KEYWORDS = frozenset(("if", "while", "for", "with", "switch"))
 ASSIGNMENTS = frozenset(("=", "||=", "&&=", "??="))
 SPREAD = "..."
+ELEMENT = "[]"  # 键算不出来的一项：X[i] = …、X.push(…)
+NEXT, BREAK = "next", "break"  # 一条语句怎么离开：接着往下走 / 跳出循环或 switch；带标签的是 "break 标签"
 
 
 class ScriptSyntaxError(ValueError):
@@ -47,11 +52,11 @@ class ScriptSyntaxError(ValueError):
 
 
 class Definition(NamedTuple):
-    """给一个名字赋值的一处。start == end 表示追不到的来源：形参、解构、循环变量、没给初值、async 函数。"""
+    """给一个名字赋值的一处。没有右边可看时（形参、解构、循环变量、没给初值、async 函数），start >= end。"""
     at: int          # 被赋值的名字
     start: int       # 右边的表达式
     end: int
-    key: str         # X.key = … 的 key；给 X 整个赋值时是 None
+    key: str         # X.key = … 的 key，算不出来是 ELEMENT；给 X 整个赋值时是 None
     settled: bool    # 自成一条语句、且和声明在同一层：执行到后面时一定已经生效
 
 
@@ -65,11 +70,33 @@ class Value(NamedTuple):
     """表达式可能取到的一个值：一段对象字面量 / 函数 / 字符串 / Object.assign(…)。"""
     start: int
     end: int
-    resolving: frozenset = frozenset()  # 追到这里经过的 Definition.at，防自引用死循环
-    patches: tuple = ()                 # 之后对它做的 X.key = …
+    patches: tuple = ()  # 之后对它做的 X.key = …
 
 
-UNKNOWN = Value(-1, -1)  # 落在词表末尾的哨兵上：不是对象、不是函数、不是字符串
+# 没有对应代码的值。start 都落在词表末尾的哨兵上：不是对象、不是函数、不是字符串
+UNKNOWN = Value(-1, -1)
+UNDEFINED = Value(-1, -2)   # 函数没 return 就走到了末尾
+UNASSIGNED = Value(-1, -3)  # let x; 还没赋值：|| 和 ?? 会跳过它，但不跟 if / else，所以 model: x 不当成没写
+
+
+def to_fixpoint(method):
+    """给会绕回自己的求值加缓存：同一轮里每个问题只算一次，绕回来时先给已知的部分，由 _solve 重跑到不再变多。
+
+    方法必须返回集合，而且只增不减（输入变多，输出不能变少），否则停不下来或结果不对。
+    """
+    @functools.wraps(method)
+    def cached(self, *question):
+        key = (method.__name__, *question)
+        known = self.answers.get(key, frozenset())
+        if key in self.asked:
+            return known
+        self.asked.add(key)
+        found = known | method(self, *question)
+        if len(found) > len(known):
+            self.answers[key] = found
+            self.has_grown = True
+        return found
+    return cached
 
 
 class Script:
@@ -87,29 +114,33 @@ class Script:
         self.scopes = self._find_scopes()
         self._find_declarations()
         self._find_assignments()
+        self.answers = {}          # to_fixpoint 的缓存：问题 → 目前知道的答案
+        self.asked = set()         # 这一轮问过的
+        self.solved = set()        # 答案已经是最终的
 
     # ---- 对外 ----
 
     def unnamed_agents(self, exempt_types):
         """看不出写了 model、也不是免检 agentType 的 agent() 所在行。"""
         return [self.lines[k] for k in self._global_uses("agent")
-                if self.texts[k - 1] != "typeof" and not self._picks_model(self._arguments(k), exempt_types)]
+                if self.texts[k - 1] != "typeof"
+                and not self._solve(self._picks_model, self._arguments(k), exempt_types)]
 
     def child_workflows(self):
         """workflow('名字') / workflow({ scriptPath: '路径' }) 里写死的子 workflow，写成 tool_input 的形状。"""
         refs = []
         for k in self._global_uses("workflow"):
             for start, end in self._arguments(k)[:1]:
-                targets = self._values(start, end)
-                refs += [{"name": self._text(target)} for target in targets]
-                refs += [{"scriptPath": self._text(path)} for path in self._lookup_all(targets, "scriptPath")[0]]
+                refs += [{"name": name} for name in self._texts(self._solve(self._values, start, end))]
+                refs += [{"scriptPath": path}
+                         for path in self._texts(self._solve(self._member_values, start, end, "scriptPath"))]
         return refs
 
     def meta_name(self):
         """export const meta 里的 name；没有就是 None。"""
         for definition in self.scopes[0].names.get("meta", ()):
-            names, _ = self._lookup_all(self._values(definition.start, definition.end), "name")
-            return self._text(names[0]) if names else None
+            names = self._texts(self._solve(self._member_values, definition.start, definition.end, "name"))
+            return names[0] if names else None
         return None
 
     # ---- 切词 ----
@@ -303,7 +334,7 @@ class Script:
             if self.texts[a] in ("{", "["):
                 names.update(self._opaque_names(a + 1, self.match[a]))
             elif a < b:
-                names[self.texts[a]] = [Definition(a, 0, 0, None, False)]
+                names[self.texts[a]] = [Definition(a, UNKNOWN.start, UNKNOWN.end, None, False)]
         return names
 
     def _scopes_around(self, k):
@@ -331,7 +362,9 @@ class Script:
             after = self._skip(target)
             if self.kinds[target] == WORD and self.texts[after] == "=":
                 names.setdefault(self.texts[target], [])  # 初值由 _find_assignments 统一补上
-            else:                                         # 解构、循环变量、没给初值
+            elif self.kinds[target] == WORD and self.texts[after] not in ("of", "in"):
+                names[self.texts[target]] = [Definition(target, UNASSIGNED.start, UNASSIGNED.end, None, False)]
+            else:                                         # 解构、循环变量
                 names.update(self._opaque_names(target, after))
             if self.texts[after] == "=":
                 after = self._expression_end(after + 1)
@@ -340,151 +373,283 @@ class Script:
             target = after + 1
 
     def _find_assignments(self):
-        """X = …（含声明的初值）和 X.key = …，记到声明 X 的那个作用域。"""
+        """X = …（含声明的初值）、X.key = …、X[…] = …、X.push(…)，记到声明 X 的那个作用域。"""
         for k, name in enumerate(self.texts):
             if self.kinds[k] != WORD or self._is_property(k):
                 continue
-            is_member = self.texts[k + 1] == "." and self.kinds[k + 2] == WORD
-            operator = k + 3 if is_member else k + 1
-            if self.texts[operator] not in ASSIGNMENTS:
+            key, operator = None, k + 1
+            if self.texts[k + 1] == "." and self.kinds[k + 2] == WORD:
+                key, operator = self.texts[k + 2], k + 3
+            elif self.texts[k + 1] == "[":
+                key, operator = self._key(k + 1) or ELEMENT, self._skip(k + 1)
+            is_append = key in ("push", "unshift") and self.texts[operator] == "("
+            if self.texts[operator] not in ASSIGNMENTS and not is_append:
                 continue
             owner = self._owner(name, k)
             if owner is None:
                 continue
+            if is_append:
+                owner.names[name] += [Definition(k, start, end, ELEMENT, False)
+                                      for start, end in self._split(operator + 1, self.match[operator])]
+                continue
             # 比终点而不是比作用域本身：形参、循环变量和它们的函数体 / 循环体是两个作用域，收在同一个 }，算同一层
             settled = (self.texts[operator] == "=" and self._starts_statement(k)
                        and next(self._scopes_around(k)).end == owner.end)
-            owner.names[name].append(Definition(k, operator + 1, self._expression_end(operator + 1),
-                                                self.texts[k + 2] if is_member else None, settled))
+            owner.names[name].append(Definition(k, operator + 1, self._expression_end(operator + 1), key, settled))
 
     def _starts_statement(self, k):
         return self.texts[k - 1] in (";", "}", "") or k - 1 in self.blocks or self._breaks_before(k)
 
-    # ---- 求值 ----
+    # ---- 语句：函数体能不能走到末尾 ----
 
-    def _values(self, start, end, resolving=frozenset()):
+    def _body_exits(self, k, end):
+        """一串语句 [k, end) 可能怎么离开：NEXT、BREAK、"break 标签"。return / throw / continue 不算离开。"""
+        exits = {NEXT}
+        while k < end and NEXT in exits:
+            k, more = self._statement(k)
+            exits = exits - {NEXT} | more
+        return exits
+
+    def _statement(self, k):
+        """k 处的一条语句：(下一条的起点, 可能怎么离开)。"""
+        text = self.texts[k]
+        if text == "{":
+            return self.match[k] + 1, self._body_exits(k + 1, self.match[k])
+        compound = {"if": self._if_statement, "switch": self._switch_statement, "try": self._try_statement,
+                    "for": self._loop_statement, "while": self._loop_statement, "do": self._loop_statement}
+        if text in compound:
+            return compound[text](k)
+        if self.kinds[k] == WORD and self.texts[k + 1] == ":":
+            after, exits = self._statement(k + 2)
+            return after, {NEXT if way == "%s %s" % (BREAK, text) else way for way in exits}
+        after = self._simple_statement_end(k)
+        if text == "break":
+            has_label = self.kinds[k + 1] == WORD and not self._breaks_before(k + 1)
+            return after, {"%s %s" % (BREAK, self.texts[k + 1]) if has_label else BREAK}
+        return after, set() if text in ("return", "throw", "continue") else {NEXT}
+
+    def _simple_statement_end(self, k):
+        """声明、表达式、return 这类不含子语句的一条，连同收尾的分号。"""
+        if self.texts[k] in ("function", "class") or self.texts[k:k + 2] == ["async", "function"]:
+            while k not in self.blocks:
+                k = self._skip(k)
+            return self.match[k] + 1
+        end = self._expression_end(k)
+        while self.texts[end] == ",":
+            end = self._expression_end(end + 1)
+        return end + 1 if self.texts[end] == ";" else end
+
+    def _if_statement(self, k):
+        after, exits = self._statement(self.match[k + 1] + 1)
+        if self.texts[after] != "else":
+            return after, exits | {NEXT}
+        after, more = self._statement(after + 1)
+        return after, exits | more
+
+    def _loop_statement(self, k):
+        if self.texts[k] == "do":
+            head, exits = self._statement(k + 1)
+            head += 1
+            after = self.match[head] + 1
+            after += self.texts[after] == ";"
+        else:
+            head = k + 2 if self.texts[k + 1] == "await" else k + 1
+            after, exits = self._statement(self.match[head] + 1)
+        condition = self.texts[head + 1:self.match[head]]
+        is_endless = condition in (["true"], ["1"]) or (";", ";") in zip(condition, condition[1:])
+        exits = {NEXT if way == BREAK else way for way in exits - {NEXT}}
+        return after, exits if is_endless else exits | {NEXT}
+
+    def _switch_statement(self, k):
+        body = self.match[k + 1] + 1
+        k, end, exits, has_default = body + 1, self.match[body], set(), False
+        while k < end:
+            if self.texts[k] in ("case", "default"):
+                has_default = has_default or self.texts[k] == "default"
+                while self.texts[k] != ":" or k in self.match:
+                    k = self._skip(k)
+                k += 1
+                exits.add(NEXT)  # 每个 case 都能直接跳进来
+                continue
+            k, more = self._statement(k)
+            if NEXT in exits:
+                exits = exits - {NEXT} | more
+        if not has_default:
+            exits.add(NEXT)
+        return end + 1, {NEXT if way == BREAK else way for way in exits}
+
+    def _try_statement(self, k):
+        after, exits = self._statement(k + 1)
+        if self.texts[after] == "catch":
+            has_binding = self.texts[after + 1] == "("
+            after, more = self._statement(self._skip(after + 1) if has_binding else after + 1)
+            exits = exits | more
+        if self.texts[after] == "finally":
+            after, more = self._statement(after + 1)
+            exits = exits | (more - {NEXT}) if NEXT in more else more
+        return after, exits
+
+    # ---- 求值：都返回 Value 的集合 ----
+
+    def _solve(self, evaluate, *arguments):
+        """反复求值，直到 to_fixpoint 的缓存不再变多。"""
+        while True:
+            self.has_grown = False
+            found = evaluate(*arguments)
+            if not self.has_grown:
+                self.solved |= self.asked
+                return found
+            self.asked = set(self.solved)
+
+    def _values(self, start, end):
         """表达式 [start, end) 可能取到的值；追不到的是 UNKNOWN。"""
         while self.texts[start] == "(" and self.match[start] == end - 1:
             start, end = start + 1, end - 1
-        logical, k = [], start
+        defaulting, conjunctions, k = [], [], start
         while k < end:
             text = self.texts[k]
             if text == "=>":
-                return [Value(start, end, resolving)]
+                return {Value(start, end)}
             if text == "?":
-                return (self._values(k + 1, self.match[k], resolving)
-                        + self._values(self.match[k] + 1, end, resolving))
-            if text in ("||", "&&", "??"):
-                logical.append(k)
+                return self._values(k + 1, self.match[k]) | self._values(self.match[k] + 1, end)
+            if text in ("||", "??"):
+                defaulting.append(k)
+            elif text == "&&":
+                conjunctions.append(k)
             k = self._skip(k)
-        if not logical:
-            return self._operand_values(start, end, resolving)
-        found = []
-        for a, b in zip([start] + [k + 1 for k in logical], logical + [end]):
-            found += self._values(a, b, resolving)
-        return found
+        operators = defaulting or conjunctions  # && 结合得更紧，和 || 混用时留给下一层
+        if not operators:
+            return self._operand_values(start, end)
+        found = set()
+        for operator in operators:
+            left = self._values(start, operator)
+            found |= {value for value in left if not self._is_skipped(value, self.texts[operator])}
+            start = operator + 1
+        return found | self._values(start, end)
 
-    def _operand_values(self, start, end, resolving):
+    def _operand_values(self, start, end):
         """不含三元 / 逻辑运算的一段：字面量、变量，或以 .key / [key] / (…) 结尾的一串。"""
         last = end - 1
         opener = self.match.get(last, last)
         if start >= end:
-            return [UNKNOWN]
+            return {Value(start, end) if start == UNASSIGNED.start else UNKNOWN}  # 没有表达式：见 Definition
         if start == last and self.kinds[start] == WORD:
-            return self._variable_values(start, resolving)
+            return self._variable_values(start)
         if start == last or opener == start or self.texts[start] == "function":
-            return [Value(start, end, resolving)]
+            return {Value(start, end)}
         if self.texts[last] == ")":
-            return self._call_values(start, opener, end, resolving)
+            return self._call_values(start, opener, end)
         if self.texts[last] == "]":
-            return self._member_values(start, opener, self._key(opener), resolving)
+            return self._member_values(start, opener, self._key(opener))
         if self._is_property(last):
-            return self._member_values(start, last - 1, self.texts[last], resolving)
-        return [UNKNOWN]
+            return self._member_values(start, last - 1, self.texts[last])
+        return {UNKNOWN}
 
-    def _variable_values(self, k, resolving):
+    @to_fixpoint
+    def _variable_values(self, k):
         """变量在词 k 处可能的值：从最近一次肯定生效的赋值算起，连同之后所有可能生效的。"""
         owner = self._owner(self.texts[k], k)
         if owner is None:
-            return [Value(k, k + 1, resolving)]  # undefined / null 这类字面量，或没声明过的全局
-        live = []                                # [(赋值, [之后的 X.key = …])]
+            return {Value(k, k + 1)}  # undefined / null 这类字面量，或没声明过的全局
+        live = []                     # [(赋值, [之后的 X.key = …])]
         for definition in owner.names[self.texts[k]]:
             settled = definition.settled and definition.end <= k
-            if definition.key is not None:
-                for _, patches in live:
-                    patches.append(definition._replace(settled=settled))
-            elif definition.at not in resolving:
+            if definition.key is None:
                 live = ([] if settled else live) + [(definition, [])]
-        found = []
+                continue
+            for _, patches in live:
+                patches.append(definition._replace(settled=settled))
+        found = set()
         for definition, patches in live:
-            for value in self._values(definition.start, definition.end, resolving | {definition.at}):
-                found.append(value._replace(patches=value.patches + tuple(patches)))
-        return found or [UNKNOWN]
+            for value in self._values(definition.start, definition.end):
+                # 循环里绕回来的值已经带着同一批 patches：去重，否则越积越长、停不下来
+                earlier = tuple(patch for patch in value.patches if patch not in patches)
+                found.add(value._replace(patches=earlier + tuple(patches)))
+        return found
 
-    def _call_values(self, start, opener, end, resolving):
+    def _call_values(self, start, opener, end):
         callee, arguments = self.texts[start:opener], self._split(opener + 1, end - 1)
         if callee == ["Object", ".", "assign"]:
-            return [Value(start, end, resolving)]
+            return {Value(start, end)}
         if callee == ["Object", ".", "freeze"] and arguments:
-            return self._values(*arguments[0], resolving)
-        return [value for function in self._values(start, opener, resolving) for value in self._returned(function)]
+            return self._values(*arguments[0])
+        return {value for function in self._values(start, opener) for value in self._returned(function)}
 
+    @to_fixpoint
     def _returned(self, function):
-        """调用同脚本里的函数得到的值；不是函数、async、生成器都看不出。"""
+        """调用同脚本里的函数得到的值；不是函数、async、生成器都看不出。只会 throw 的函数没有值。"""
         if self.texts[function.start] == "function":
             body = self.match[self.texts.index("(", function.start)] + 1
         else:
             body = self._skip(function.start) + 1
             if function.end <= body or self.texts[body - 1] != "=>":
-                return [UNKNOWN]
+                return {UNKNOWN}
         if self.texts[body] != "{":
-            return self._values(body, function.end, function.resolving)
-        found, k = [], body + 1
+            return self._values(body, function.end)
+        found, k = set(), body + 1
+        if NEXT in self._body_exits(k, self.match[body]):
+            found.add(UNDEFINED)
         while k < self.match[body]:
             if self.texts[k] == "return":
-                found += self._values(k + 1, self._expression_end(k + 1), function.resolving)
+                end = self._expression_end(k + 1)
+                found |= self._values(k + 1, end) if k + 1 < end else {UNDEFINED}
             k = self.match[k] + 1 if k in self.function_bodies else k + 1
-        return found or [UNKNOWN]
+        return found
 
-    def _member_values(self, start, end, key, resolving):
-        found, is_given = self._lookup_all(self._values(start, end, resolving), key)
-        return found if is_given else found + [UNKNOWN]
+    def _member_values(self, start, end, key):
+        """表达式 [start, end) 的 .key；key 是 None（下标算不出来）时每一项都算。"""
+        found = set()
+        for value in self._values(start, end):
+            if key is None:
+                found |= self._elements(value)
+            else:
+                found |= {UNKNOWN if field is None else field for field, in self._fields(value, (key,))}
+        return found
 
-    def _lookup_all(self, values, key):
-        """几个可能的对象合起来看 key：可能取到的值，以及是不是每一个都一定给了它。"""
-        found, is_given = [], True
-        for value in values:
-            more, given = self._lookup(value, key)
-            found += more
-            is_given = is_given and given
-        return found, is_given
+    @to_fixpoint
+    def _elements(self, value):
+        """对象或数组里每一项的值。"""
+        entries = self._entries(value)
+        is_table = self.texts[value.start] in ("{", "[", "Object")
+        found = set() if is_table and any(is_certain for *_, is_certain in entries) else {UNKNOWN}
+        for name, start, end, _ in entries:
+            for item in self._values(start, end):
+                found |= self._elements(item) if name == SPREAD else {item}
+        return found
 
-    def _lookup(self, value, key):
-        """value.key 可能取到的值，以及 key 是不是一定给了。key 是 None（下标算不出来）时每一项都算。"""
-        found, is_given = [], False
+    @to_fixpoint
+    def _fields(self, value, keys):
+        """value 的这几个键合起来可能是什么：每种可能是一个和 keys 等长的元组，None 表示没给。
+
+        几个键要一起算：分开算就分不清「这一支只有 model、那一支只有 agentType」和「有一支两个都没有」。
+        """
+        found = {(None,) * len(keys)}
         for name, start, end, is_certain in self._entries(value):
             if name == SPREAD:
-                more, is_certain = self._lookup_all(self._values(start, end, value.resolving), key)
-            elif key is None or name == key:
-                more = self._values(start, end, value.resolving)
+                given = {fields for item in self._values(start, end) for fields in self._fields(item, keys)}
+            elif name in keys:
+                given = {tuple(item if key == name else None for key in keys) for item in self._values(start, end)}
             else:
                 continue
-            found = more if is_certain and key is not None else found + more  # 一定生效的盖过写在前面的
-            is_given = is_given or is_certain
-        return found, is_given
+            merged = {tuple(old if new is None else new for old, new in zip(before, after))
+                      for before in found for after in given}
+            found = merged if is_certain else found | merged  # 一定生效的盖过写在前面的
+        return found
 
     def _entries(self, value):
-        """对象的 (键, 值起点, 值终点, 是否一定生效)，按先后；展开的键是 SPREAD。"""
-        entries = []
+        """对象的 (键, 值起点, 值终点, 是否一定生效)，按先后；展开的键是 SPREAD，数组元素的键是 ELEMENT。"""
+        entries, opener = [], self.texts[value.start]
         if self.texts[value.start:value.start + 3] == ["Object", ".", "assign"]:  # 每个实参等于一次展开
             entries = [(SPREAD, a, b, True) for a, b in self._split(value.start + 4, value.end - 1)]
-        elif self.texts[value.start] == "{":
-            entries = [self._entry(a, b) for a, b in self._split(value.start + 1, value.end - 1)]
+        elif opener in ("{", "["):
+            entries = [self._entry(a, b, opener) for a, b in self._split(value.start + 1, value.end - 1)]
         return entries + [(patch.key, patch.start, patch.end, patch.settled) for patch in value.patches]
 
-    def _entry(self, start, end):
+    def _entry(self, start, end, opener):
         if self.texts[start] == SPREAD:
             return SPREAD, start + 1, end, True
+        if opener == "[":
+            return ELEMENT, start, end, True
         after = self._skip(start)
         if after < end and self.texts[after] == ":":
             return self._key(start), after + 1, end, True
@@ -504,12 +669,24 @@ class Script:
             return self.source[self.offsets[value.start] + 1:self.offsets[value.start + 1]]
         return None
 
+    def _texts(self, values):
+        return sorted({self._text(value) for value in values} - {None})
+
+    def _is_nullish(self, value):
+        return value[:2] == UNDEFINED[:2] or self.texts[value.start:value.end] in (["undefined"], ["null"])
+
     def _is_blank(self, value):
         """undefined / null / 空串 / 纯空白。看不出来的不算。"""
         text = self._text(value)
-        if text is None:
-            return self.texts[value.start:value.end] in (["undefined"], ["null"])
-        return not text.strip()
+        return self._is_nullish(value) if text is None else not text.strip()
+
+    def _is_skipped(self, value, operator):
+        """value 在 operator 左边时，结果一定不会是它。?? 只跳过 undefined / null，|| 还跳过空串、false、0。"""
+        if operator == "&&":
+            return False
+        if self._is_nullish(value) or value[:2] == UNASSIGNED[:2]:
+            return True
+        return operator == "||" and (self._text(value) == "" or self.texts[value.start:value.end] in (["false"], ["0"]))
 
     # ---- 判定 ----
 
@@ -535,8 +712,9 @@ class Script:
     def _picks_model(self, arguments, exempt_types):
         if len(arguments) < 2 or self.texts[arguments[0][0]] == SPREAD:  # agent(...xs, {…})：数不出 {…} 是第几个
             return False
-        options = self._values(*arguments[1])
-        models, has_model = self._lookup_all(options, "model")
-        types, has_type = self._lookup_all(options, "agentType")
-        return ((has_model and not any(self._is_blank(model) for model in models))
-                or (has_type and all(self._text(name) in exempt_types for name in types)))
+        choices = {fields for options in self._values(*arguments[1])
+                   for fields in self._fields(options, ("model", "agentType"))}
+        return bool(choices) and all(
+            (model is not None and not self._is_blank(model))
+            or (agent_type is not None and self._text(agent_type) in exempt_types)
+            for model, agent_type in choices)
