@@ -9,6 +9,8 @@
 # shell_segments.py）按 guard 自身所在目录查找，所以变异时要把 guard 副本和这六个 .py 一起拷进同一个临时目录，
 # 再改其中一个。规则 5 的变异清单：邻接判定改回「整串有 | 且有 $?」→ 误拦类反例转红；清空末段白名单 → deny 正例转红；
 # 去掉 pipestatus / pipefail 豁免 → 对应反例转红；live 判定改看剥引号后的词 → 单引号 / heredoc / bash -c 反例转红。
+# 规则 10 / 11 的判定器是 heavy_task_check.py / mem_gate_check.py，也共用 shell_segments.py；规则 11 还要 import 上一级目录的
+# heavy_slot.py，所以变异副本要按 <临时目录>/hooks/ + <临时目录>/heavy_slot.py 摆，少了它规则 11 恒放行、正例全红。
 #
 # 每条规则至少 2 正 2 反，反例优先覆盖规则本身明写的放行例外（venv 绝对路径、cd 锚定、引号等），
 # 因为那些例外才是最容易被后来人"顺手收紧"改坏的部分。
@@ -24,6 +26,10 @@ BARE_DIR=$(mktemp -d)
 VENV_DIR=$(mktemp -d)
 mkdir -p "$VENV_DIR/.venv/bin"
 trap 'rm -rf "$BARE_DIR" "$VENV_DIR"' EXIT
+# 规则 11 看内存读数：默认注入「正常」，否则在内存吃紧的机器上跑，其他规则的放行用例会被它拦成假红
+export HEAVY_SLOT_FAKE_FILE=$BARE_DIR/mem_readings
+echo "1 50 2 100" > "$HEAVY_SLOT_FAKE_FILE"
+unset HEAVY_MIN_FREE_PCT
 
 run_guard() {
   # $1 = 命令串（可多行）· $2 = 可选 cwd（不给则 payload 不带 cwd 字段）
@@ -343,7 +349,7 @@ expect_allow "R9 scope get --global（git 2.46+）是读" "git config get --glob
 
 # ---- 规则 10：没走全机重任务槽的多 worker pytest ----
 # 变异清单：删掉 heavy_slot.py 放行 → 「已走槽」反例转红；SERIAL 清空 → 「-n 1」反例转红；
-# 不认 python -m pytest → 对应正例转红；RUNNERS 去掉 wt → 「wt run」正例转红。
+# 不认 python -m pytest → 对应正例转红；shell_segments 的 RUNNERS 去掉 wt → 「wt run」正例转红。
 expect_deny  "R10 pytest -n auto"               "pytest -n auto api/tests"                                   "命中 pytest -n auto"
 expect_deny  "R10 .venv python -m pytest -n 6"  "/Users/colar/x/.venv/bin/python -m pytest -n 6 api/tests experiments scripts" "命中 pytest -n 6"
 expect_deny  "R10 -nauto 紧贴写"                "cd /Users/colar/x && pytest -nauto --cov=src"              "命中 pytest -n auto"
@@ -362,6 +368,194 @@ expect_allow "R10 --help"                       "pytest -n auto --help"
 expect_allow "R10 grep 参数里提到"              "grep -rn \"pytest -n auto\" /Users/colar/x/scripts"
 expect_allow "R10 heredoc 正文里提到"           $'cat > /Users/colar/x/NOTES.md <<\'EOF\'\n别直接跑 pytest -n auto\nEOF\necho done'
 expect_allow "R10 别的命令的 -n"                "git log -n 5 && pytest api/tests/test_x.py"
+expect_deny  "R10 uv run 带选项"                "uv run -q --with pytest-xdist pytest -n 8"                  "命中 pytest -n 8"
+expect_deny  "R10 wt run 里再包 env"            "wt run fab-line env A=1 .venv/bin/python -m pytest -n auto" "命中 pytest -n auto"
+expect_deny  "R10 /usr/bin/time 包着"           "/usr/bin/time -l pytest -n 4"                               "命中 pytest -n 4"
+
+# ---- 规则 11：内存吃紧时，没走放行口就起新的脚本 / 测试 / 容器 ----
+# 读数全部走 HEAVY_SLOT_FAKE_FILE 注入（压力 空闲% swap 磁盘），不看本机真实内存；mem 换读数，本节末尾换回正常。
+# 变异清单（每条都已验证会转红）：memory_refusal 或 guard 粗筛的压力判据反向 → 「正常时放行」「粗筛口径」红；
+# heavy_slot 的默认阈值改成 25 而 guard 没跟着改 → 「粗筛口径」红；
+# 内联类返回 SCRIPT → 「警告级放行内联」红；NEVER_GATED 清空 → 白名单与已走槽两组红；只拦脚本类的开关去掉（危急级也只拦
+# SCRIPT）→ 「危急级拦内联」红；resolve 恒返回原词 → $PY 事故原句红；guard 去掉粗筛 → 「正常时不起判定器」红；
+# heavy_slot 的 HEAVY_ADMIT_WAIT_MAX 默认值改了而提示没跟着改 → 「警告级提示说清最多等多久」红。
+WARN="2 50 3 100" LOW_FREE="1 19 3 100" CRITICAL="4 8 7 100"
+SLOT_PY='python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py'
+# 每行：该被点名的那一段 ⇥ 整条命令。前七条是两次整机压垮的原文形态
+mem_script_cases=$(cat <<'CASES'
+python dp2_run.py	cd /some/dir && mkdir -p gt && python dp2_run.py
+$PY $P/colorist/e3.py	P=/x; cd $P/ccdgrain_sk; PY=$P/bench/venv/bin/python; $PY $P/colorist/e3.py 2>&1 | grep -v Warn
+.venv/bin/python ../skface/t.py	cd /x/work; .venv/bin/python ../skface/t.py 2>&1 | tail -30
+python3 sim/mutate.py	cd /x && python3 sim/mutate.py
+python3 mut2.py	MUT_TMP=$PWD/muttmp JOBS=8 python3 mut2.py $PWD/snap/scripts/hooks > mut_all.out 2>&1
+python3 gen_new.py	time python3 gen_new.py 777001 4000 dev/scripts/hooks 2>&1 | tail -6
+.venv/bin/python -m pytest	PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q -p no:cacheprovider api/tests/test_deploy_guards.py
+python3 -u -X faulthandler x.py	python3 -u -X faulthandler x.py
+python3 -Im pkg.mod	python3 -Im pkg.mod --flag
+python3 -W ignore x.py	python3 -W ignore x.py -c not_inline
+/opt/homebrew/bin/python3.12 x.py	/opt/homebrew/bin/python3.12 x.py
+$PY x.py	export PY=/x/.venv/bin/python; "$PY" x.py
+python3 $T	T=/x/train.py; python3 $T
+node x.js	node x.js
+node -r dotenv/config x.mjs	node -r dotenv/config x.mjs
+node --test	node --test
+pytest -q	pytest -q api/tests/test_x.py
+npm run build	npm run build
+npm --prefix /x test	npm --prefix /x test
+pnpm --filter web build	cd /x && pnpm --filter web build
+yarn start	yarn start
+npx vitest	npx vitest run
+make -j4 all	make -j4 all
+bun test	bun test
+bun x.ts	bun x.ts
+deno task dev	deno task dev
+cargo build	cargo build --release
+go test	go test ./...
+swift build	swift build
+uvicorn app:app	uvicorn app:app --port 8000
+docker run	docker run --rm img
+docker --context colima build	docker --context colima build -t x .
+docker buildx build	docker buildx build -t x .
+docker compose -f a.yml up	docker compose -f a.yml up -d
+docker-compose up	docker-compose up
+.venv/bin/mypy src	cd /x && .venv/bin/mypy src
+node_modules/.bin/tsc	node_modules/.bin/tsc -p .
+uv run pytest	uv run pytest -q tests/test_x.py
+uv run -q --with numpy python x.py	uv run -q --with numpy python x.py
+uv run spikes/x.py	uv run spikes/x.py
+uv run -m pkg.mod	uv run -m pkg.mod
+poetry run python x.py	poetry run python x.py
+wt run fab-line env A=1 .venv/bin/python x.py	wt run fab-line env A=1 .venv/bin/python x.py
+python x.py	sudo timeout 60 env A=1 python x.py
+python x.py	bash -c 'cd /y && python x.py'
+/x/bin/python3 -B collect.py	/usr/bin/time -l /x/bin/python3 -B collect.py
+/x/.venv/bin/python x.py	sandbox-exec -p '(version 1)(allow default)' /x/.venv/bin/python x.py
+python b.py	python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label a -- python a.py && python b.py
+python3 y.py	python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label y -- cd /x && python3 y.py
+CASES
+)
+mem_inline_cases=$(cat <<'CASES'
+python3 -c	python3 -c "print(1)"
+python3 -Bc	cd /x && python3 -Bc 'import json; print(json.dumps({}))'
+python3	cat x.py | python3
+python3	python3 > /x/out.txt 2>&1 < /x/in.py
+uv run python -c	uv run python -c "print(1)"
+node -e	node -e "console.log(1)"
+node	node --input-type=module < /x/a.mjs
+python3 -m json.tool	curl -s http://127.0.0.1/x | python3 -m json.tool
+.venv/bin/ruff check	cd /x && .venv/bin/ruff check src
+CASES
+)
+# 任何读数都不拦：白名单、已走槽 / 放行口、不起项目代码的命令、只是提到
+mem_never_cases=$(cat <<'CASES'
+node /Users/colar/code/session-board/scripts/todo.mjs done 1
+node ~/code/session-board/scripts/todo.mjs set "跑 python3 mut2.py" "收尾"
+T=~/code/session-board/scripts/todo.mjs; node $T done 1
+python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py status
+python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py run --priority gate --label x -- pytest -n auto api/tests
+cd /x && MUT_TMP=$PWD/muttmp JOBS=8 python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label mut -- python3 mut2.py $PWD/snap > mut_all.out 2>&1
+H=$HOME/Desktop/colar-agents/scripts/heavy_slot.py; python3 $H admit --label x -- python3 x.py
+/x/.venv/bin/python -u /Users/colar/Desktop/colar-agents/scripts/mem_watchdog.py --once
+git status --short && git log -n 5
+gh pr view 12 --json title
+ls -la /x; grep -rn foo /x | sed -n 1,20p; cat /x/a.py | head -5
+curl -s http://127.0.0.1:4317/api
+grep -n "python3 mut2.py" notes.md
+echo python3 mut2.py
+git commit -m "chore: run python3 mut2.py under the slot"
+ls # python3 mut2.py
+python3 --version; node -v; npm --version; pytest --version
+npm ls; npm view react version
+docker ps -a; docker compose down; docker compose -f a.yml logs web; docker image ls
+source /x/.venv/bin/activate
+CASES
+)
+mem_heredoc_edit=$'python3 - <<\'PY\'\nfrom pathlib import Path\np = Path("/x/a.md")\np.write_text(p.read_text().replace("a", "b"))\nPY'
+mem_heredoc_mention=$'cat > /x/run.md <<\'EOF\'\npython3 mut2.py\nnpm run build\nEOF\necho done'
+
+mem() { echo "$1" > "$HEAVY_SLOT_FAKE_FILE"; }
+expect_mem() {  # $1 deny|allow · $2 读数 · $3 用例表（deny 表带「点名的段」列）
+  local segment command
+  mem "$2"
+  while IFS=$'\t' read -r segment command; do
+    case "$1" in
+      deny)  expect_deny  "R11 读数「$2」" "$command" "先别直接起：$segment" ;;
+      allow) expect_allow "R11 读数「$2」" "${command:-$segment}" ;;
+    esac
+  done <<< "$3"
+}
+expect_mem allow "1 50 2 100"  "$mem_script_cases"
+expect_mem allow "1 50 2 100"  "$mem_inline_cases"
+expect_mem deny  "$WARN"       "$mem_script_cases"
+expect_mem allow "$WARN"       "$mem_inline_cases"
+expect_mem allow "$WARN"       "$mem_never_cases"
+expect_mem deny  "$LOW_FREE"   "$(head -n 7 <<< "$mem_script_cases")"
+expect_mem allow "$LOW_FREE"   "$mem_inline_cases"
+expect_mem deny  "$CRITICAL"   "$mem_script_cases"
+expect_mem deny  "$CRITICAL"   "$mem_inline_cases"
+expect_mem allow "$CRITICAL"   "$mem_never_cases"
+
+mem "1 50 2 100"
+expect_allow "R11 here-string 之后换行，内存正常"   $'cat <<< x\npython3 mut2.py'
+mem "$WARN"
+expect_deny  "R11 here-string 之后换行"             $'cat <<< x\npython3 mut2.py'  "先别直接起：python3 mut2.py"
+expect_allow "R11 警告级放行 heredoc 文本改写"      "$mem_heredoc_edit"
+expect_allow "R11 警告级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
+expect_deny  "R11 提示给出能直接套用的改法"         "python3 x.py"      "$SLOT_PY admit --label <名> -- "
+expect_deny  "R11 提示带当前读数"                   "python3 x.py"      "内存压力 2 · 空闲 50%"
+# 提示里的秒数照抄 heavy_slot.py 的默认值（取法同 test_heavy_slot.sh）：只改一边就会教 agent 设错超时
+admit_wait=$(env -u HEAVY_ADMIT_WAIT_MAX -u HEAVY_SLOT_HELD python3 -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import heavy_slot
+heavy_slot.wait_for_admission = lambda **asked: print(round(asked["wait_max"]))
+heavy_slot.exec_command = lambda command: 0
+heavy_slot.main(["admit", "--", "true"])' "$(cd "$(dirname "$GUARD")/.." && pwd)")
+expect_deny  "R11 警告级提示说清最多等多久"         "python3 x.py"      "最多等约 ${admit_wait} 秒就会放行"
+expect_deny  "R11 警告级提示说前台超时通常够用"     "python3 x.py"      "2 分钟前台超时通常够用"
+expect_deny  "R11 多 worker pytest 仍归规则 10"     "pytest -n auto"    "命中 pytest -n auto"
+mem "$CRITICAL"
+expect_deny  "R11 危急级连 heredoc 文本改写也拦"    "$mem_heredoc_edit" "先别直接起：python3 - "
+expect_deny  "R11 危急级提示说清等满也不放行"       "python3 x.py"      "危急级：admit 等满也不会放行"
+expect_deny  "R11 危急级提示先告诉 Colar 或挪云端"  "python3 x.py"      "先告诉 Colar，或把活挪到云端"
+expect_deny  "R11 内联被拦时指向 Edit / Write"      "$mem_heredoc_edit" "Edit / Write"
+expect_allow "R11 危急级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
+
+# 粗筛口径：guard 里的 bash 判断只是省一次 python，结论必须处处等于 heavy_slot.py 自己的内存闸（含它的默认阈值）
+GUARD_DIR=$(cd "$(dirname "$GUARD")" && pwd)
+for reading in "1 50" "1 20" "1 19" "1 24" "2 90" "4 5" "3 90" "1 xx" "xx 50" "xx 5" ""; do
+  mem "$reading"
+  verdict=$(python3 -c 'import sys; sys.path.append(sys.argv[1])
+import heavy_slot as slot
+print("allow" if slot.memory_refusal(slot.read_readings(), slot.min_free_pct()) is None else "deny")' "$GUARD_DIR/..")
+  if [ "$verdict" = deny ]; then
+    expect_deny  "R11 粗筛口径与内存闸一致「${reading}」" "python3 x.py" "先别直接起"
+  else
+    expect_allow "R11 粗筛口径与内存闸一致「${reading}」" "python3 x.py"
+  fi
+done
+mem "1 20"
+export HEAVY_MIN_FREE_PCT=20.5
+expect_deny  "R11 阈值不是整数时交给判定器"         "python3 x.py"      "先别直接起"
+unset HEAVY_MIN_FREE_PCT
+rm -f "$HEAVY_SLOT_FAKE_FILE"
+expect_allow "R11 读数读不到就放行（fail-open）"    "python3 x.py"
+
+# 内存正常时不许起判定器：把判定器换成一起就留痕、并且必报命中的替身
+SPY_DIR=$BARE_DIR/spy/hooks
+mkdir -p "$SPY_DIR"
+cp "$GUARD_DIR"/*.py "$SPY_DIR/"
+cp "$GUARD" "$SPY_DIR/bash_pitfall_guard.sh"
+printf 'import sys\nopen(%s, "w").close()\nprint("script", "替身读数", "替身", sep="\\t")\n' "'$BARE_DIR/spy/started'" > "$SPY_DIR/mem_gate_check.py"
+REAL_GUARD=$GUARD GUARD=$SPY_DIR/bash_pitfall_guard.sh
+mem "1 50 2 100"
+expect_allow "R11 正常时不起判定器"                 "python3 x.py"
+if [ -e "$BARE_DIR/spy/started" ]; then fail=$((fail + 1)); echo "FAIL R11 内存正常时起了判定器"; else pass=$((pass + 1)); fi
+mem "$WARN"
+expect_deny  "R11 替身在吃紧时确实会被调到"         "python3 x.py"      "替身"
+rm "$SPY_DIR/mem_gate_check.py"
+expect_allow "R11 判定器缺失就放行"                 "python3 x.py"
+GUARD=$REAL_GUARD
+mem "1 50 2 100"
 
 echo "PASS $pass / FAIL $fail"
 [ "$fail" -eq 0 ]

@@ -26,7 +26,8 @@ case "$free_pct" in ''|*[!0-9]*) exit 0 ;; esac
 [ "$pressure" = 1 ] && [ "$free_pct" -ge "$warn_free_pct" ] && exit 0
 
 reading="压力等级 ${pressure}（1 正常 / 2 警告 / 4 危急），空闲 ${free_pct}%${swap_gb:+，swap 已用 ${swap_gb}G}"
-advice="非跑不可就走全机重任务槽：python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py run --label <名> -- <命令>（它会等内存缓下来再放行），或者挪到 Colab。谁在占内存：塔台 http://127.0.0.1:4317 的占用排行"
+heavy_slot="python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py"
+advice="非跑不可：普通脚本走放行口 ${heavy_slot} admit --label <名> -- <命令>（不占槽，内存缓下来就放行）；多 worker 测试走重任务槽 ${heavy_slot} run --label <名> -- <命令>（排队，全机同时只跑一套）；或者挪到 Colab。谁在占内存：塔台 http://127.0.0.1:4317 的占用排行"
 if [ "$pressure" = 4 ]; then
   echo "[memory-watermark::hook-only] ⛔ 本机内存告急（${reading}）：这一轮不要在本机起任何吃内存的任务（模型推理 / 训练、多 worker 测试、Docker、无头浏览器），先告诉 Colar。${advice}"
 else

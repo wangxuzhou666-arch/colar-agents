@@ -19,12 +19,12 @@ pytest 拦到槽里去。只看 -n：内存乘数是 xdist 的 worker 数；单�
 各仓自己接了槽的入口脚本（织锦 clean_check_all.sh / check_all.sh / coverage_snapshot.py）不在这里拦，它们内部排队。
 """
 import re
+import shlex
 import sys
 
-from shell_segments import first_hit
+from shell_segments import first_hit, runner_inner
 
 PYTHON = re.compile(r"python[0-9.]*")
-RUNNERS = {"uv": 1, "poetry": 1, "pipenv": 1, "wt": 2}   # 命令词 → 跳过几个词才是被包的命令（wt run <名> …）
 SERIAL = {"0", "1"}
 
 
@@ -61,10 +61,9 @@ def heavy_leaf(base, rest, assigns):
             if arg == "-mpytest":
                 return pytest_hit(rest[index + 1:])
         return None
-    skip = RUNNERS.get(base)
-    if skip and rest[:1] == ["run"] and len(rest) > skip:
-        inner = rest[skip:]
-        return heavy_leaf(inner[0].rsplit("/", 1)[-1], inner[1:], assigns)
+    inner = runner_inner(base, rest)
+    if inner:
+        return first_hit(shlex.join(inner), heavy_leaf)   # 重走一遍切词：被包的还可能是 env A=1 pytest 或 bash -c
     return None
 
 
