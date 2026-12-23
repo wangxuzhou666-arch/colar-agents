@@ -218,6 +218,7 @@ app() {  # $1 编号 · $2 yes = 必须排除 / no = 必须可杀 · $3 可执�
 }
 app 1 yes "/Applications/Numbers.app/Contents/MacOS/Numbers"
 app 1 yes "/Applications/Utilities/Some Tool.app/Contents/MacOS/Some Tool"
+app 1 yes "/Applications/Some IDE.app/Contents/Resources/Developer/bin/tool"
 app 1 yes "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
 app 2 yes "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
 app 3 yes "$REAL_HOME/Applications/JobPatrol.app/Contents/MacOS/JobPatrol"
@@ -227,6 +228,13 @@ app 4 no "/Users/someone-else/Applications/Tool.app/Contents/MacOS/Tool"
 app 4 no "/opt/Applications/Tool.app/Contents/MacOS/Tool"
 app 5 no "/Applications/some-toolchain/bin/python3"
 app 6 yes "python3.14"
+# Xcode 的工具链目录不受保护（/usr/bin 下那几个的真身），Xcode 自己仍受保护
+XCODE=/Applications/Xcode.app/Contents
+app 9 no "$XCODE/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+app 9 no "$XCODE/Developer/usr/bin/git"
+app 9 no "$XCODE/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend"
+app 0 yes "$XCODE/MacOS/Xcode"
+app 0 yes "$XCODE/Applications/Instruments.app/Contents/MacOS/Instruments"
 fake '[F(base(task_mb=9000) + [P(700, 121, 3, "/Applications/Numbers.app/Contents/MacOS/Numbers"), P(701, 700, 3), P(702, 121, 3, "node"), P(703, 121, 3)])]'; once
 check "S5.7 目标的后代里有被排除的：只跳过它（和路径取不到的），其余照杀，不算放弃" 'signaled == {121, 701, 703} and not aborted and struck == [("R1", 121)]'
 fake '[F([dict(p, ignores_term=True) if p["pid"] == 121 else p for p in base(task_mb=9000)] + [P(700, 121, 3, "/Applications/Numbers.app/Contents/MacOS/Numbers", born=3)])]'; once
@@ -403,14 +411,6 @@ int main(void) {
 }
 CEOF
   cc -o "$T/claude" "$T/claude.c" || { expect "J0 编译假 claude" false; return; }
-  # 找一个不在受保护目录里的解释器：/usr/bin/python3 的真身在 Xcode.app 里，看门狗按规则不杀它
-  local hog_py="" candidate
-  while read -r candidate; do
-    "$candidate" -c 'import os,sys; sys.path.append(sys.argv[1]); import mem_watchdog as w; sys.exit(w.is_exempt(w.LiveSystem().process(os.getpid())))' \
-      "$(dirname "$WATCHDOG")" 2>/dev/null && { hog_py="$candidate"; break; }
-  done < <(type -ap python3)
-  expect "J0 PATH 里有不在受保护目录里的 python3" [ -n "$hog_py" ]
-  [ -n "$hog_py" ] || return
   # 吃 60MB 的任务；--with-claude：再拉起一个内层 claude；--stubborn：收到 SIGTERM 先把当时的击杀记录抄一份，再生一个孩子，然后赖着不走
   cat > "$T/hog.py" <<'PYEOF'
 import os, shutil, signal, subprocess, sys, time
@@ -439,7 +439,7 @@ PYEOF
   exec 9> "$T/commands"
   export MEM_WATCHDOG_ONLY_CLAUDE_PID="$claude" MEM_WATCHDOG_CAP_GB=0.04
 
-  echo "echo \$\$ > $T/shell.pid; /bin/sleep 120 & echo \$! > $T/sleeper.pid; $hog_py $T/hog.py $T hog1 & wait" >&9
+  echo "echo \$\$ > $T/shell.pid; /bin/sleep 120 & echo \$! > $T/sleeper.pid; $PY $T/hog.py $T hog1 & wait" >&9
   wait_until 100 test -s "$T/hog1.pid"
   sleeper=$(cat "$T/sleeper.pid"); hog=$(cat "$T/hog1.pid"); shell=$(cat "$T/shell.pid")
   own_pids+=("$sleeper" "$hog" "$shell")
@@ -461,7 +461,7 @@ PYEOF
   check "J7 真机记录：规则、归属、拉起它的外壳" "struck == [('R1', $hog)] and kills[0]['claude_pid'] == $claude and kills[0]['ancestors'][0]['pid'] == $shell and 'hog.py' in kills[0]['command']"
 
   # 夹层：claude → zsh → 超限的 python → 内层 claude
-  echo "$hog_py $T/hog.py $T hog3 --with-claude; true" >&9
+  echo "$PY $T/hog.py $T hog3 --with-claude; true" >&9
   wait_until 100 test -s "$T/hog3.pid"
   middle=$(cat "$T/hog3.pid"); inner=$(cat "$T/inner_claude.pid"); own_pids+=("$middle" "$inner")
   rm -rf "${T:?}/state"
@@ -476,7 +476,7 @@ PYEOF
   own_pids+=("$watchdog_pid")
   wait_until 50 grep -q "开始" "$T/err"
   sleep 0.5
-  echo "(nohup $hog_py $T/hog.py $T hog2 --stubborn > /dev/null 2>&1 &)" >&9
+  echo "(nohup $PY $T/hog.py $T hog2 --stubborn > /dev/null 2>&1 &)" >&9
   wait_until 100 test -s "$T/hog2.pid"
   hog=$(cat "$T/hog2.pid"); own_pids+=("$hog")
   expect "J8 nohup 双 fork 出去的孤儿也被杀，不理 SIGTERM 也没用" wait_until 80 is_gone "$hog"

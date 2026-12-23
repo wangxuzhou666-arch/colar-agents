@@ -16,7 +16,8 @@
   · 任何一个 claude 的祖先，不只是最外层那个：跑 `claude -p` 的脚本既是外层会话的后代，又是内层会话的祖先，杀它等于杀内层会话。
   · 真实可执行文件在 /Applications、/System/Applications 或本用户的 ~/Applications 下某个 .app 包里的：可能是用户正开着、有未保存内容
     的窗口。只有这三个目录，别处的 .app 照杀（测试拉起的无头浏览器装在 ~/Library/Caches 下）。
-    ⚠ /usr/bin/python3 和 /usr/bin/git 的真身在 /Applications/Xcode.app 里，因此也不杀：用它跑的失控脚本，本看门狗管不到。
+    例外：路径经过应用包的 Contents/Developer/ 的不受保护，那是 Xcode 的工具链目录，/usr/bin/python3、git、clang、swiftc 的真身都在
+    里面。保护的目的是不杀有未保存内容的图形应用，命令行工具链不是；而用系统自带的 Python 跑的脚本一样会失控。
   · 取不到可执行文件路径的（刚退出，或文件已被删）。
   孤儿：曾被直接看到是 claude 后代的进程，父进程退出、被 launchd 收养后仍然可杀，这是有意的——后台起的失控脚本在外壳退出后正是
     这种形态。按（pid，启动时间）记，pid 复用不会误认。从没直接看到过的 launchd 子进程一律不算，哪怕它和已知后代同一个进程组。
@@ -49,7 +50,8 @@
 
 已知限制：
   · 常驻进程起来之前（或重启期间）就已经成了孤儿的进程不管。once / status 是单次扫描，同样看不到它们。
-  · 孤儿偶尔会漏（负载 10 左右实测 179 次漏 2 次）：外壳 fork 完几乎立刻退出，赶不上在它退出前看一眼。漏了就不可杀，不会错杀。
+  · 机器负载高时孤儿偶尔会漏记（负载 10 左右实测 179 次漏 2 次）：外壳 fork 完几乎立刻退出，赶不上在它退出前看一眼。漏了只是不杀，
+    不会错杀。
   · Safari 的真身在系统的 Cryptexes 卷里，不在那三个目录下，所以不受保护；用 open 打开的本来就不是会话的后代，不受影响。
   · 以 `node cli.js` 形式跑的旧版 CLI 不认（可执行文件是 node），它名下的进程不受管。
   · claude 进程自己不受管。它内嵌的 grep / find 也是同一个可执行文件，一并放过。
@@ -163,11 +165,13 @@ def is_claude(process: Process) -> bool:
 
 # realpath：内核给的是解析过链接的真实路径，家目录要是经链接过去的，不解析就永远对不上
 APP_ROOTS = ("/Applications/", "/System/Applications/", os.path.realpath(os.path.expanduser("~/Applications")) + "/")
+TOOLCHAIN_DIR = ".app/Contents/Developer/"
 
 
 def is_exempt(process: Process) -> bool:
     has_path = process.exe.startswith("/")
-    return not has_path or (process.exe.startswith(APP_ROOTS) and ".app/" in process.exe)
+    is_in_app = process.exe.startswith(APP_ROOTS) and ".app/" in process.exe
+    return not has_path or (is_in_app and TOOLCHAIN_DIR not in process.exe)
 
 
 class _BsdInfo(ctypes.Structure):

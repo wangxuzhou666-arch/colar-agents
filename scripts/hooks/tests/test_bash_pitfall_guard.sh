@@ -495,7 +495,10 @@ expect_mem deny  "$CRITICAL"   "$mem_script_cases"
 expect_mem deny  "$CRITICAL"   "$mem_inline_cases"
 expect_mem allow "$CRITICAL"   "$mem_never_cases"
 
+mem "1 50 2 100"
+expect_allow "R11 here-string 之后换行，内存正常"   $'cat <<< x\npython3 mut2.py'
 mem "$WARN"
+expect_deny  "R11 here-string 之后换行"             $'cat <<< x\npython3 mut2.py'  "先别直接起：python3 mut2.py"
 expect_allow "R11 警告级放行 heredoc 文本改写"      "$mem_heredoc_edit"
 expect_allow "R11 警告级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
 expect_deny  "R11 提示给出能直接套用的改法"         "python3 x.py"      "$SLOT_PY admit --label <名> -- "

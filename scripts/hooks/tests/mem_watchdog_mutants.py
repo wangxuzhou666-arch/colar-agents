@@ -81,8 +81,11 @@ MUTANTS = [
     Mutant("fork 时只看一层", WATCHDOG, "            pending += fresh_pids\n", "", "B6"),
     Mutant("无关进程 fork 的孩子也记", WATCHDOG, "self._owners.get(parent.identity)", "self._owners.get(parent.identity, (100, 1))", "B7"),
     # 安全边界五：三个应用目录与取不到路径的
-    Mutant("不看应用目录", WATCHDOG, 'return not has_path or (process.exe.startswith(APP_ROOTS) and ".app/" in process.exe)', "return not has_path",
-           "S5.1 S5.2 S5.3 S5.7 S5.8"),
+    Mutant("不看应用目录", WATCHDOG, "return not has_path or (is_in_app and TOOLCHAIN_DIR not in process.exe)", "return not has_path",
+           "S5.0 S5.1 S5.2 S5.3 S5.7 S5.8"),
+    Mutant("工具链目录也保护", WATCHDOG, "(is_in_app and TOOLCHAIN_DIR not in process.exe)", "is_in_app", "S5.9"),
+    Mutant("整个 Xcode.app 都不保护", WATCHDOG, 'TOOLCHAIN_DIR = ".app/Contents/Developer/"', 'TOOLCHAIN_DIR = "/Xcode.app/"', "S5.0"),
+    Mutant("路径里有 Developer 就不保护", WATCHDOG, 'TOOLCHAIN_DIR = ".app/Contents/Developer/"', 'TOOLCHAIN_DIR = "/Developer/"', "S5.1"),
     Mutant("放宽成任意位置的 .app", WATCHDOG, 'process.exe.startswith(APP_ROOTS) and ".app/"', '".app/"', "S5.4"),
     Mutant("应用目录下不是 .app 的也排除", WATCHDOG, 'process.exe.startswith(APP_ROOTS) and ".app/" in process.exe', "process.exe.startswith(APP_ROOTS)", "S5.5"),
     Mutant("去掉 /Applications", WATCHDOG, '("/Applications/", "/System', '("/System', "S5.1 S5.7"),
