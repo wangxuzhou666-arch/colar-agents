@@ -7,7 +7,8 @@
 #   memory_refusal 恒返回 None →「内存压力」「空闲内存」各条红；run 不 set_inheritable（exec 时锁 fd 被关掉）→「A 占槽时 B 超时」红；
 #   admit 的锁 fd 改成可继承且 exec 前不关 →「第一个还在跑时后来的就能放行」红；seconds_until_settled 恒返回 0 → 各条「隔开」红；
 #   去掉 ahead == 0 →「先来的先放行」红；去掉危急分支 →「危急级等满不放行」红；去掉 has_expired 的插队 →「等满的不必排到最前」红；
-#   cmd_admit 不看 HEAVY_SLOT_HELD →「已在槽内」红；admit 的默认等待上限 / 默认间隔改成别的数 →「默认值」两条红。
+#   cmd_admit 不看 HEAVY_SLOT_HELD →「已在槽内」红；admit 的默认等待上限 / 默认间隔改成别的数 →「默认值」两条红；
+#   collect_status 的 held 恒真 / queue 倒序 / memory_refusal 恒 None / holder_alive 恒真 →「status --json」各条红。
 # 全部读数走 HEAVY_SLOT_FAKE_FILE，不看本机真实内存；槽目录在临时目录，不碰 ~/.cache/heavy-slot。
 #
 # 时序纪律（机器忙的时候起一个 python 就可能要好几秒，靠 sleep 余量成立的断言会偶发假红）：
@@ -61,6 +62,9 @@ for _ in $(seq 6000); do
 done
 SH
 release() { touch "$T/$1.release"; }
+status_json() {  # status_json <python 表达式，s = 解析后的 status --json>
+  slot status --json 2>&1 | python3 -c 'import json, sys; s = json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
+}
 
 # ── 1. run：exec 成目标命令，透传退出码，带 HEAVY_SLOT_HELD ──
 normal
@@ -110,10 +114,18 @@ start C run --priority adhoc --label C -- sh -c "echo C >> '$T/order'"
 wait_queued queue C
 start D run --priority deploy --label D -- sh -c "echo D >> '$T/order'"
 wait_queued queue D
+# 塔台读的就是这几个字段（session-board/server/heavySlot.ts）
+got=$(status_json '[s["held"], s["holder"]["label"], s["holder_alive"], s["memory_refusal"]]')
+expect "status --json 给出占槽者（${got}）" [ "$got" = "[True, 'A2', True, None]" ]
+got=$(status_json '[(t["label"], t["priority"], type(t["pid"]).__name__, "T" in t["enqueued"]) for t in s["queue"]]')
+expect "status --json 按出队顺序列出排队的（${got}）" [ "$got" = "[('D', 'deploy', 'int', True), ('C', 'adhoc', 'int', True)]" ]
 release A2
 wait
 order=$(tr '\n' ' ' < "$T/order")
 expect "部署门插队到 adhoc 前面（顺序：${order}）" [ "$order" = "D C " ]
+
+got=$(status_json '[s["held"], s["queue"], s["holder_alive"]]')
+expect "都跑完后 status --json 说槽空、没人排、上一个已退出（${got}）" [ "$got" = "[False, [], False]" ]
 
 # ── 5. 死票：主人已死（票上没锁）的票不挡路，并被清掉 ──
 dead="$HEAVY_SLOT_DIR/queue/0-00000000000000000001-99999.json"
@@ -130,6 +142,8 @@ expect "内存压力：放行时喊出来（${err}）" grep -q "照常放行" <<
 err=$(HEAVY_MEM_WAIT_MAX=3600 slot run --wait-max 0.5 -- true 2>&1); rc=$?
 expect "内存压力：没等满就排队超时（rc=${rc}）" [ "$rc" = 75 ]
 expect "内存压力：超时原因是内存（${err}）" grep -q "内存压力等级 2" <<< "$err"
+got=$(status_json 's["memory_refusal"]')
+expect "status --json 说明内存为什么不放行（${got}）" grep -q "内存压力等级 2" <<< "$got"
 readings "1 10 2 100"
 err=$(HEAVY_MEM_WAIT_MAX=3600 slot run --wait-max 0.5 -- true 2>&1); rc=$?
 expect "空闲内存不足时不放行（rc=${rc}）" [ "$rc" = 75 ]

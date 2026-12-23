@@ -43,7 +43,9 @@
       给 bash 用：调用方先 `exec 7>>"$(heavy_slot.py lockfile)"`，本命令对继承来的 fd 7 加锁后退出。锁挂在打开文件描述上，
       调用方 shell 仍持有它，直到 shell 和继承了 fd 7 的子进程全部退出。调用方拿到后自己 export HEAVY_SLOT_HELD。
   heavy_slot.py lockfile   打印槽锁文件路径（顺手建目录）
-  heavy_slot.py status     谁在占槽、队列、几个在等放行、上次放行时刻、此刻的内存 / swap / 磁盘读数
+  heavy_slot.py status [--json]
+      谁在占槽、队列、几个在等放行、上次放行时刻、此刻的内存 / swap / 磁盘读数。--json 给程序读（塔台的「重任务队列」），
+      字段见 collect_status；改字段名要同步改塔台的 server/heavySlot.ts。
   重入：环境里已有 HEAVY_SLOT_HELD（已经在某个槽里）→ run / admit 直接 exec、acquire 直接成功，不再排队。
 
 退出码：run / admit 成功时就是被包命令的退出码；没拿到槽（排队超时 / 磁盘不足 / 旋钮不合法）、admit 等满仍危急
@@ -255,8 +257,7 @@ def slot_is_held(fd: int) -> bool:
     return False
 
 
-def holder_summary(directory: Path) -> str:
-    holder = read_json(directory / "holder.json")
+def holder_summary(holder: dict) -> str:
     if not holder:
         return "（占槽者没留记录）"
     return f"{holder.get('label', '?')}（pid {holder.get('pid', '?')}，{holder.get('started', '?')} 起）"
@@ -299,7 +300,7 @@ def wait_for_slot(slot_fd: int, *, priority: str, label: str, holder_pid: int, w
                     break
                 fcntl.flock(slot_fd, fcntl.LOCK_UN)
             waited = now - start
-            wait_on = reason or f"占槽：{holder_summary(directory)}，前面 {ahead} 个"
+            wait_on = reason or f"占槽：{holder_summary(read_json(directory / 'holder.json'))}，前面 {ahead} 个"
             if waited >= wait_max:
                 raise SlotError(f"排队 {waited:.0f}s 没拿到槽（上限 {wait_max:.0f}s）；{wait_on}。"
                                 f"看全貌：python3 {Path(__file__).resolve()} status")
@@ -435,16 +436,36 @@ def pid_alive(pid) -> bool:
     return True
 
 
-def cmd_status(_args) -> int:
+def collect_status() -> dict:
+    """status 的全部内容。queue / admit_queue 按出队顺序；held 为 False 时 holder 是上一个占槽的（从没有过就是空）。
+    memory_refusal：槽空着、轮到了却还不放行的内存原因，None = 内存不拦。"""
     directory = slot_dir()
     fd = os.open(lockfile_path(), os.O_RDWR | os.O_CREAT, 0o644)
     held = slot_is_held(fd)
     os.close(fd)
     holder = read_json(directory / "holder.json")
-    tickets = [read_json(path) for path in live_tickets(directory / "queue", None)]
-    if held:
-        print(f"占槽：{holder_summary(directory)}")
-        if holder and not pid_alive(holder.get("pid")):
+    readings = read_readings()
+    return {
+        "held": held,
+        "holder": holder,
+        "holder_alive": bool(holder) and pid_alive(holder.get("pid")),
+        "queue": [read_json(path) for path in live_tickets(directory / "queue", None)],
+        "admit_queue": [read_json(path) for path in live_tickets(directory / "admit-queue", None)],
+        "last_admission": read_json(directory / "admit.json"),
+        "memory_refusal": memory_refusal(readings, min_free_pct()),
+        "readings": readings._asdict(),
+    }
+
+
+def cmd_status(args) -> int:
+    status = collect_status()
+    if args.json:
+        print(json.dumps(status, ensure_ascii=False))
+        return 0
+    holder, tickets = status["holder"], status["queue"]
+    if status["held"]:
+        print(f"占槽：{holder_summary(holder)}")
+        if holder and not status["holder_alive"]:
             waiters = {str(t.get("pid")) for t in tickets}
             try:
                 out = subprocess.run(["lsof", "-t", str(lockfile_path())], capture_output=True, text=True,
@@ -460,12 +481,11 @@ def cmd_status(_args) -> int:
     for index, ticket in enumerate(tickets, 1):
         print(f"  排队 {index}：{ticket.get('label', '?')} [{ticket.get('priority', '?')}] pid {ticket.get('pid', '?')}，"
               f"{ticket.get('enqueued', '?')} 入队")
-    waiting = [read_json(path) for path in live_tickets(directory / "admit-queue", None)]
+    waiting, last_admission = status["admit_queue"], status["last_admission"]
     names = "、".join(f"{t.get('label', '?')} pid {t.get('pid', '?')}" for t in waiting)
-    last_admission = read_json(directory / "admit.json")
     last_seen = f"{last_admission['admitted']}（{last_admission['label']}）" if last_admission else "没有记录"
     print(f"等放行（admit）：{len(waiting)} 个{'（' + names + '）' if names else ''}；上次放行：{last_seen}")
-    print(read_readings().describe())
+    print(Readings(**status["readings"]).describe())
     return 0
 
 
@@ -489,7 +509,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             p.add_argument("--fd", type=int, required=True)
             p.add_argument("--holder-pid", type=int, required=True)
-    sub.add_parser("status")
+    sub.add_parser("status").add_argument("--json", action="store_true")
     sub.add_parser("lockfile")
     args = parser.parse_args(argv)
     fail_exit = getattr(args, "fail_exit", DEFAULT_FAIL_EXIT)
