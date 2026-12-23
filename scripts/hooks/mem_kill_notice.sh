@@ -12,13 +12,15 @@
 #   消息里带被杀命令和拉起它的 Bash 命令原文，由 agent 自己判断是不是它起的。
 # 不重复：收件人 = payload 的 agent_id（只有子 agent 里有），没有就用 session_id（主会话）。每个收件人一个游标文件
 #   $MEM_WATCHDOG_DIR/seen/<收件人>，记着「击杀记录看到第几个字节」。
+# 放弃的击杀：看门狗先记「要杀」再动手，中途放弃会补一条同 id 的。两条一起读到 → 当没发生；先报了「杀掉了」、后读到放弃 → 补一句更正。
+#   靠 id 到看过的那部分里查，不要求两条在同一次里读到。
 #
 # 快路径：击杀记录不比自己的游标新就退出，只有 bash 内建操作，不起任何外部命令。每个收件人的第一次调用要起一次 Python 建游标。
 # 送进上下文的方式：stdout JSON 的 hookSpecificOutput.additionalContext（三个事件都认）。
 # hook 自身异常一律静默退出 0，不阻断工具调用；判定器崩了会把 traceback 写到 $MEM_WATCHDOG_DIR/notice-error.log。
 # 判定器：同目录 mem_kill_notice.py。自证测试：bash scripts/hooks/tests/test_mem_kill_notice.sh
 
-state_dir="${MEM_WATCHDOG_DIR:-$HOME/.cache/mem-watchdog}"
+state_dir="${MEM_WATCHDOG_DIR-$HOME/.cache/mem-watchdog}"     # 设成空串不回落：看门狗遇到空串会拒绝启动，这里跟着什么都不做
 kills="$state_dir/kills.jsonl"
 [ -e "$kills" ] || exit 0
 

@@ -33,14 +33,16 @@ expect() {
 }
 
 reset() { rm -rf "${T:?}/state"; mkdir -p "$T/state"; : > "$T/state/kills.jsonl"; }
-# 追加一条击杀：$1 被杀命令 · $2 claude pid · $3 claude 启动时间 · $4 几分钟前 · $5 空跑（True / False）· $6 放弃的原因（空 = 真杀了）
+# 追加一条击杀：$1 被杀命令 · $2 claude pid · $3 claude 启动时间 · $4 几分钟前 · $5 空跑（True / False）· $6 放弃的原因（空 = 真杀了）·
+#   $7 哪一次击杀（默认每条各是一次；写 - 表示旧版本写的、没有 id）
 kill_record() {
   "$real_python" - "$T/state/kills.jsonl" "$@" <<'PYEOF'
-import datetime, json, sys
-path, command, claude_pid, claude_started, minutes_ago, dry_run, aborted = (sys.argv[1:] + ["", "100", "1", "0", "False", ""][len(sys.argv) - 2:])[:7]
+import datetime, json, sys, uuid
+defaults = ["", "100", "1", "0", "False", "", uuid.uuid4().hex]
+path, command, claude_pid, claude_started, minutes_ago, dry_run, aborted, kill_id = (sys.argv[1:] + defaults[len(sys.argv) - 2:])[:8]
 when = datetime.datetime.now().astimezone() - datetime.timedelta(minutes=float(minutes_ago))
 with open(path, "a") as kills:
-    kills.write(json.dumps({"time": when.isoformat(timespec="seconds"), "rule": "R1", "dry_run": dry_run == "True", "pid": 4242,
+    kills.write(json.dumps({**({} if kill_id == "-" else {"id": kill_id}), "time": when.isoformat(timespec="seconds"), "rule": "R1", "dry_run": dry_run == "True", "pid": 4242,
                             "footprint_gb": 7.5, "command": command, "claude_pid": int(claude_pid), "claude_started": int(claude_started),
                             "ancestors": [{"pid": 50, "command": "bash run_all.sh"}, {"pid": 49, "command": "'cd /w && bash run_all.sh'"}],
                             "pressure": 1, "free_pct": 40, "aborted": aborted or None}, ensure_ascii=False) + "\n")
@@ -135,9 +137,42 @@ kill_record "python3 spared2.py" 100 1 0 False "后代里有 claude，整个放�
 hook PostToolUse agent-a
 expect "4.5 放弃的和真杀的混在一起时只报真杀" [ "$(grep -c "spared" <<< "$OUT")$(grep -c "real2.py" <<< "$OUT")" = 01 ]
 
+# 先记了「要杀」、动手途中又放弃的：同一个 id 的第二条
+GAVE_UP="收到 SIGTERM 后没退出，不补 SIGKILL：后代里有 claude"
+retracted() { kill_record "$1" 100 1 0 False "$GAVE_UP" "$2"; }
+reset; hook PostToolUse agent-a; kill_record "python3 kept.py" 100 1 0 False "" k1; kill_record "python3 real3.py"; retracted "python3 kept.py" k1
+hook PostToolUse agent-a
+expect "4.6 两条一起读到：没杀成的不报，也不发更正；别的真杀照报" [ "$(grep -c "kept.py" <<< "$OUT")$(grep -c "real3.py" <<< "$OUT")$(grep -c "更正" <<< "$OUT")" = 010 ]
+reset; hook PostToolUse agent-a; kill_record "python3 kept.py" 100 1 0 False "" k1
+hook PostToolUseFailure agent-a
+expect "4.7 放弃之前就读到了：先照报" says "杀掉了本会话名下的进程 pid 4242"
+retracted "python3 kept.py" k1; kill_record "python3 real4.py"
+hook PostToolUse agent-a
+expect "4.8 后来读到放弃：补一句更正，带 pid、原因和命令" [ "$(grep -o "更正：[^。]*pid 4242[^。]*没有杀成[^。]*$GAVE_UP[^。]*。命令：python3 kept.py" <<< "$OUT" | wc -l | tr -d ' ')" = 1 ]
+expect "4.9 同一批里的真杀照报，更正不带「杀掉了本会话」的说法" [ "$(grep -o "杀掉了本会话名下的进程" <<< "$OUT" | wc -l | tr -d ' ')$(grep -c "被杀命令：python3 real4.py" <<< "$OUT")" = 11 ]
+hook PostToolUse agent-a
+expect "4.10 更正只发一次" is_silent
+hook PostToolUse agent-new
+expect "4.11 没听说过那次击杀的收件人不收更正" [ "$(grep -c "kept.py" <<< "$OUT")$(grep -c "real4.py" <<< "$OUT")" = 01 ]
+reset; hook PostToolUse agent-a; kill_record "python3 other_kept.py" 200 1 0 False "" k2; hook PostToolUse agent-a
+kill_record "python3 other_kept.py" 200 1 0 False "$GAVE_UP" k2; hook PostToolUse agent-a
+expect "4.12 别的会话的更正不报" is_silent
+reset; hook PostToolUse agent-a; kill_record "python3 struck_twice.py" 100 1 0 False "" k3; hook PostToolUse agent-a
+kill_record "python3 struck_twice.py" 100 1 0 False "后代里有 claude" k4; hook PostToolUse agent-a
+expect "4.13 同一个 pid 另一次击杀的放弃记录，不算对上一次的更正" is_silent
+reset; hook PostToolUse agent-a; kill_record "python3 old_format.py" 100 1 0 False "" -; hook PostToolUse agent-a
+expect "4.14 旧版本写的记录没有 id：照报" says "old_format.py"
+kill_record "python3 old_format.py" 100 1 0 False "$GAVE_UP" -; kill_record "python3 old_real.py" 100 1 0 False "" -; hook PostToolUse agent-a
+expect "4.15 没有 id 的放弃记录对不上号：不更正，也不抵消旁边没有 id 的真杀" [ "$(grep -c "old_format" <<< "$OUT")$(grep -c "old_real.py" <<< "$OUT")" = 01 ]
+
 # ---- 5 快路径 ----
 rm -rf "$T/state"; hook PostToolUse agent-a
 expect "5.1 看门狗没装过：静默，不起 Python" [ "$PYTHON_CALLS" = 0 -a -z "$OUT" ]
+mkdir -p "$T/default_home/.cache"; reset; kill_record "python3 default_dir.py"; cp -R "$T/state" "$T/default_home/.cache/mem-watchdog"
+OUT=$(HOME="$T/default_home" MEM_WATCHDOG_DIR='' "$HOOK_BASH" "$HOOK" < "$T/payload" 2>&1)
+expect "5.5 状态目录设成空串：什么都不做，不去碰默认目录" [ -z "$OUT" -a ! -e "$T/default_home/.cache/mem-watchdog/seen" ]
+OUT=$(unset MEM_WATCHDOG_DIR; HOME="$T/default_home" "$HOOK_BASH" "$HOOK" < "$T/payload" 2>&1)
+expect "5.6 没设时照旧读 ~/.cache/mem-watchdog" says "default_dir.py"
 reset; touch -t 202601010000 "$T/state/kills.jsonl"
 hook PostToolUse agent-a
 expect "5.2 每个收件人的第一次调用起一次 Python 建游标" [ "$PYTHON_CALLS" = 1 -a -z "$OUT" ]
