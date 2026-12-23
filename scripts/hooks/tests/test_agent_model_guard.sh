@@ -1086,6 +1086,13 @@ else
 fi
 echo "   T2 同一个变量重新赋值 42 次：平均 ${MS}ms/次"
 
+# 语法写错的脚本也不能让判定器空转：忘了给返回的对象加括号。alarm 到点会杀掉判定器，退出码不是 10（拦）就算红
+wf_payload script="const mk = (l) => { label: l, model: 'opus' }
+await agent('p', mk('a'))"
+perl -e 'alarm 5; exec @ARGV' python3 "$(dirname "$GUARD")/agent_model_check.py" < "$TMP/p.json" > /dev/null 2>&1
+RC=$?
+if [ "$RC" -eq 10 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL[time] T3 忘了加括号的箭头函数：判定器 exit ${RC}（want 10，142 = 超时）"; fi
+
 # ============ F 组：python3 缺失、判定器缺失 / 崩溃 → 放行且零输出 ============
 want_quiet() { # $1 标签 · $2 guard 路径 · $3 PATH
   local out rc
@@ -1116,6 +1123,10 @@ done
 # 判定器的 stdout 跟着 locale 走：不是 UTF-8 时中文写不出去，一崩就静默放行
 payload Agent general-purpose --
 LC_ALL=en_US.ISO8859-1 assert_block "F4 locale 不是 UTF-8 时照样拦" "subagent_type=general-purpose" "${HOW[@]}"
+
+# 点名的那一行里有不成对的代理字符（被截断的 emoji）
+printf '%s' '{"tool_name":"Workflow","tool_input":{"script":"agent(\u0027\ud800\u0027)"},"cwd":"/tmp"}' > "$TMP/p.json"
+assert_block "F5 摘录里有写不出去的字符时照样拦" "agent("
 
 echo "PASS $pass / FAIL $fail"
 [ "$fail" -eq 0 ]

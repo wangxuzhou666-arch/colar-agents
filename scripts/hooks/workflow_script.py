@@ -437,7 +437,8 @@ class Script:
         end = self._expression_end(k)
         while self.texts[end] == ",":
             end = self._expression_end(end + 1)
-        return end + 1 if self.texts[end] == ";" else end
+        # 至少前进一个词：语法写错的脚本（=> { label: l, model: 'opus' } 忘了加括号）会停在不配对的冒号上，不前进就是死循环
+        return end + 1 if self.texts[end] == ";" else max(end, k + 1)
 
     def _if_statement(self, k):
         after, exits = self._statement(self.match[k + 1] + 1)

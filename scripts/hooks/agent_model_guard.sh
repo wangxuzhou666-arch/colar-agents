@@ -69,7 +69,8 @@
 #   - 73KB 脚本约 70ms/次，含 python 启动；同一个变量有条件地重新赋值 42 次，约 40ms。
 #   - 求值拿随机生成的 1.2 万份脚本和 node 真跑的结果对过：没有别名改写时零漏拦（2026-12-22）。
 #   - 语句切分（函数能不能走到末尾）在 1500 份真实 .js 的 3.4 万个函数体上零崩溃、零错位（2026-12-22）。
-#   - 这半边还没做 live 探针（写的时候 matcher 只接了 Agent），tool_name 叫 Workflow 是从 transcript 的 tool_use 看来的。
+#   - 2026-12-22 接线（matcher 改成 Agent|Workflow）后做了 live 探针：不写 model 的 agent() 被拦，点名到行，
+#     stderr 原样回到模型；补上 model 后同款脚本放行并跑完。由此确认 stdin 的 tool_name 就是 Workflow。
 #
 # 已知边界：
 #   - 只管写没写，不管运行时的值：model: args.x 这次没传就是 undefined，照样放行。
@@ -77,7 +78,8 @@
 #     括号或引号不配对的脚本（本来就起不来）。用户自己敲 /名字 起的 workflow 过不过 PreToolUse，没验证。
 #   - 会误拦：不跟条件分支，let opts 或 opts.model 在 if / else 两支里各赋一次值也算看不出。opts.model ??= …
 #     和 ||= 也不认，要写成 opts.model = opts.model ?? …。在那次调用里写上 model 就过。
-#   - 会漏：同一个对象有两个名字（const b = a），通过其中一个把 model 改空，另一个名字看不出来。
+#   - 会漏：同一个对象有两个名字（const b = a），通过其中一个把 model 改空，另一个名字看不出来；
+#     事后把 model 去掉的写法（delete o.model、T.a.model = undefined、Object.assign(o, { model: undefined })）。
 #   - 续跑（scriptPath + resumeFromRunId）照样查：给旧脚本补 model 等于改了那次调用，从它起缓存作废、重新跑。
 #   - SendMessage 续派沿用原 agent 的模型，不归本 hook 管。
 #

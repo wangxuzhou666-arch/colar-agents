@@ -150,7 +150,8 @@ def main():
         message = None
     if message is None:
         return 0
-    sys.stdout.reconfigure(encoding="utf-8")  # hook 进程可能没有 UTF-8 locale，中文写不出去会变成崩溃 = 放行
+    # hook 进程可能没有 UTF-8 locale，点名的那行里也可能有被截断的 emoji；写不出去会变成崩溃 = 放行
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(message)
     return BLOCK_EXIT
 
