@@ -37,7 +37,7 @@ class Mutant(NamedTuple):
 
 MUTANTS = [
     # 可杀集合
-    Mutant("不排除 claude 自身", WATCHDOG, "protected = set(claudes)", "protected = set()", "A6"),
+    Mutant("不排除 claude 自身", WATCHDOG, "            protected.add(claude.pid)\n", "", "A6"),
     Mutant("不排除 claude 的祖先", WATCHDOG, "for ancestor in _parent_chain(table, claude))", "for ancestor in ())", "A6 A8 S1.1 S1.2"),
     Mutant("全机进程都可杀", WATCHDOG, "for pid in owners if pid not in protected}", "for pid in table if pid not in protected}", "A1"),
     Mutant("不认 claude.exe", WATCHDOG, '("claude", "claude.exe")', '("claude",)', "A9"),
@@ -46,31 +46,32 @@ MUTANTS = [
     Mutant("ONLY_CLAUDE_PID 不生效", WATCHDOG, "return claude.identity if self.config.only_claude_pid in (None, claude.pid) else None",
            "return claude.identity", "A11 B8"),
     # 安全边界一：claude 的祖先
-    Mutant("只保护最外层 claude 的祖先", WATCHDOG, "for claude in claudes.values():", "for claude in [each for each in claudes.values() if each.pid not in owners]:",
-           "S1.1 S1.2"),
+    Mutant("只保护最外层 claude 的祖先", WATCHDOG, "for claude in claude_like:",
+           "for claude in [each for each in claude_like if each.pid not in owners]:", "S1.1 S1.2"),
     Mutant("下手前不重扫", WATCHDOG, "        self.observe()      # 读占用", "        # 读占用", "S1.3 S1.4"),
-    Mutant("后代里有 claude 也照杀", WATCHDOG, "if any(is_claude(member) for member in family):", "if False:", "S1.3 S1.4"),
-    Mutant("只跳过 claude，不放弃整次", WATCHDOG, """            if any(is_claude(member) for member in family):
+    Mutant("后代里有 claude 也照杀", WATCHDOG, "elif any(is_claude(member) for member in self._family(target.process)):", "elif False:",
+           "S1.3 S1.4"),
+    Mutant("只跳过 claude，不放弃整次", WATCHDOG, """            elif any(is_claude(member) for member in self._family(target.process)):
                 kill["aborted"] = "后代里有 claude，整个放弃"
-            else:
-                strikes.append((kill, [member for member in family if not is_exempt(member)]))
-""", """            strikes.append((kill, [member for member in family if not is_exempt(member) and not is_claude(member)]))
-""", "S1.3 S1.4"),
+""", "", "S1.3 S1.4"),
     Mutant("放弃了不留记录", WATCHDOG, '                kill["aborted"] = "后代里有 claude，整个放弃"\n', "                continue\n", "S1.3 S1.4"),
     Mutant("宽限期里有了 claude 也补 SIGKILL", WATCHDOG, "if any(is_claude(member) for member in remaining):", "if False:", "S1.5"),
     Mutant("宽限期里放弃了不留记录", WATCHDOG, "                self._append_kills([kill])\n", "", "S1.5"),
     Mutant("放弃过一次就永远不管", WATCHDOG, "self._struck.difference_update(victim.identity for victim in victims)", "pass", "S1.6"),
     # 安全边界二：认 claude 只看可执行文件
-    Mutant("按命令行认 claude", WATCHDOG, "for pid, process in table.items() if is_claude(process)}",
-           'for pid, process in table.items() if is_claude(process) or "claude" in self.system.command(process)}', "S2.1 S2.2 S2.3 S2.4 S2.5"),
+    Mutant("按命令行认 claude", WATCHDOG, "for process in table.values() if is_claude(process)]",
+           'for process in table.values() if is_claude(process) or (not process.link_only and "claude" in self.system.command(process))]',
+           "S2.1 S2.2 S2.3 S2.4 S2.5"),
     Mutant("路径里有 claude 字样就算", WATCHDOG, 'if name in ("claude", "claude.exe"):', 'if "claude" in process.exe:', "S2.5 A10"),
     # 安全边界三：发信号前核对身份
-    Mutant("重扫后不核对目标", WATCHDOG, "            if not self._is_same(target.process):\n                continue\n", "", "S3.1"),
+    Mutant("重扫后不核对目标", WATCHDOG, "            if current is None:\n                continue\n",
+           "            current = current or target.process\n", "S3.1"),
     Mutant("SIGTERM 前不核对身份", WATCHDOG, "self._signal(victim, signal.SIGTERM)", "self.system.send_signal(victim.pid, signal.SIGTERM)", "S3.3"),   # 目标自己（S3.2）在重扫后还核对过一次，单拆这处不红
     Mutant("SIGKILL 前不核对身份", WATCHDOG, "self._signal(member, signal.SIGKILL)", "self.system.send_signal(member.pid, signal.SIGKILL)", "S3.4 S3.5"),
-    Mutant("身份只比 pid", WATCHDOG, "return current is not None and current.identity == process.identity", "return current is not None",
-           "S3.1 S3.2 S3.3 S3.4 S3.5"),
-    Mutant("找后代时根只比 pid", WATCHDOG, "if process.identity == root.identity]", "if process.pid == root.pid]", "S3.6"),
+    Mutant("身份只比 pid", WATCHDOG, "return current if current is not None and current.identity == process.identity else None",
+           "return current", "S3.1 S3.2 S3.3 S3.4 S3.5"),
+    Mutant("找后代时根只比 pid", WATCHDOG, "for process in self.table.values() if process.identity == root.identity]\n        seen, victims",
+           "for process in self.table.values() if process.pid == root.pid]\n        seen, victims", "S3.6"),
     # 安全边界四：孤儿只认直接看到过的
     Mutant("launchd 的孩子都算孤儿", WATCHDOG, "owner = self._owners.get(process.identity)\n",
            "owner = self._owners.get(process.identity) or next((claude.identity for claude in claudes.values()), None)\n", "S4.1 S4.2 A5"),
@@ -81,9 +82,9 @@ MUTANTS = [
     Mutant("fork 时只看一层", WATCHDOG, "            pending += fresh_pids\n", "", "B6"),
     Mutant("无关进程 fork 的孩子也记", WATCHDOG, "self._owners.get(parent.identity)", "self._owners.get(parent.identity, (100, 1))", "B7"),
     # 安全边界五：三个应用目录与取不到路径的
-    Mutant("不看应用目录", WATCHDOG, "return not has_path or (is_in_app and TOOLCHAIN_DIR not in process.exe)", "return not has_path",
+    Mutant("不看应用目录", WATCHDOG, "return is_in_app and TOOLCHAIN_DIR not in process.exe", "return False",
            "S5.0 S5.1 S5.2 S5.3 S5.7 S5.8"),
-    Mutant("工具链目录也保护", WATCHDOG, "(is_in_app and TOOLCHAIN_DIR not in process.exe)", "is_in_app", "S5.9"),
+    Mutant("工具链目录也保护", WATCHDOG, "return is_in_app and TOOLCHAIN_DIR not in process.exe", "return is_in_app", "S5.9"),
     Mutant("整个 Xcode.app 都不保护", WATCHDOG, 'TOOLCHAIN_DIR = ".app/Contents/Developer/"', 'TOOLCHAIN_DIR = "/Xcode.app/"', "S5.0"),
     Mutant("路径里有 Developer 就不保护", WATCHDOG, 'TOOLCHAIN_DIR = ".app/Contents/Developer/"', 'TOOLCHAIN_DIR = "/Developer/"', "S5.1"),
     Mutant("放宽成任意位置的 .app", WATCHDOG, 'process.exe.startswith(APP_ROOTS) and ".app/"', '".app/"', "S5.4"),
@@ -92,14 +93,14 @@ MUTANTS = [
     Mutant("去掉 /System/Applications", WATCHDOG, '"/System/Applications/", ', "", "S5.2"),
     Mutant("去掉 ~/Applications", WATCHDOG, ', os.path.realpath(os.path.expanduser("~/Applications")) + "/")', ")", "S5.3"),
     Mutant("~/Applications 不解析链接", WATCHDOG, 'os.path.realpath(os.path.expanduser("~/Applications"))', 'os.path.expanduser("~/Applications")', "S5.3"),
-    Mutant("取不到路径的默认可杀", WATCHDOG, "return not has_path or (", "return has_path and (", "S5.6 S5.7"),
-    Mutant("SIGTERM 也发给被排除的后代", WATCHDOG, "[member for member in family if not is_exempt(member)]", "family", "S5.7"),
-    Mutant("SIGKILL 也发给被排除的后代", WATCHDOG, "                if not is_exempt(member):\n", "                if True:\n", "S5.8"),
+    Mutant("取不到路径的默认可杀", WATCHDOG, "return not has_path or is_protected_app(process)",
+           "return has_path and is_protected_app(process)", "S5.6 S5.7"),
     # R1
     Mutant("R1 比较反向", WATCHDOG, "reading.footprint > self.config.cap_bytes", "reading.footprint < self.config.cap_bytes", "C1 C2"),
     Mutant("R1 边界含等号", WATCHDOG, "reading.footprint > self.config.cap_bytes", "reading.footprint >= self.config.cap_bytes", "C1"),
-    Mutant("后代不一起杀", WATCHDOG, "family = self._family(target.process)", "family = [target.process]", "C5 S1.3"),
-    Mutant("不补 SIGKILL", WATCHDOG, "            for member in remaining:\n", "            for member in []:\n", "C8"),
+    Mutant("后代不一起杀", WATCHDOG, "strikes.append((kill, self._victims(target.process)))", "strikes.append((kill, [target.process]))", "C5"),
+    Mutant("不补 SIGKILL", WATCHDOG, "for member in (member for victim in victims for member in self._victims(victim)):",
+           "for member in []:", "C8"),
     Mutant("不给 SIGTERM 的机会", WATCHDOG, "self._signal(victim, signal.SIGTERM)", "self._signal(victim, signal.SIGKILL)", "C2 C8"),
     Mutant("杀完再查归属", WATCHDOG, '"claude_pid": reading.claude[0]', '"claude_pid": self._owners[process.identity][0]', "C2 F2"),
     # R2
@@ -123,7 +124,7 @@ MUTANTS = [
     Mutant("故障日志不限流", WATCHDOG, "if repr(err) != last_failure or now", "if True or now", "F4"),
     Mutant("记录写不进就不杀", WATCHDOG, "        except OSError:\n            log.exception(\"击杀", "        except ZeroDivisionError:\n            log.exception(\"击杀", "F5"),
     Mutant("上限允许为 0", WATCHDOG, '_positive_knob("MEM_WATCHDOG_CAP_GB", 6)', 'knob("MEM_WATCHDOG_CAP_GB", 6)', "F6"),
-    Mutant("DRY_RUN=true 当成没开", WATCHDOG, 'if raw not in ("", "0", "1"):', "if False:", "F6"),
+    Mutant("DRY_RUN=true 当成没开", WATCHDOG, 'if raw not in (None, "0", "1"):', "if False:", "F6"),
     Mutant("记录带出环境变量", WATCHDOG, '.split(b"\\0")[:argc]', '.split(b"\\0")', "I1"),
     Mutant("量 RSS", WATCHDOG, "return usage.phys_footprint", "return usage.resident_size", "I1"),
     Mutant("锁被碰一下就放弃启动", WATCHDOG, "LOCK_WAIT_SEC = 3", "LOCK_WAIT_SEC = 0", "H5"),
@@ -142,6 +143,61 @@ MUTANTS = [
            "J9", needs_e2e=True),
     Mutant("宽限期里生的孩子不管", WATCHDOG, "        self.observe()      # 宽限期", "        # 宽限期", "J10", needs_e2e=True),
     Mutant("按进程组杀", WATCHDOG, "os.kill(pid, signum)", "os.killpg(os.getpgid(pid), signum)", "J4", needs_e2e=True),
+    # 发信号前看它现在是谁
+    Mutant("SIGTERM 前只核对身份", WATCHDOG, "self._signal(victim, signal.SIGTERM)",
+           "self._current(victim) and self.system.send_signal(victim.pid, signal.SIGTERM)", "L1.3"),
+    Mutant("SIGKILL 前只核对身份", WATCHDOG, "self._signal(member, signal.SIGKILL)",
+           "self._current(member) and self.system.send_signal(member.pid, signal.SIGKILL)", "L1.4"),
+    Mutant("变成 claude 的照发", WATCHDOG, "if current and not is_claude(current) and", "if current and", "L1.3 L1.4"),
+    Mutant("变成受保护应用的照发", WATCHDOG, " and not is_exempt(current):", ":", "L1.3 L1.4"),
+    Mutant("目标自己变了也照杀", WATCHDOG, "if is_claude(current) or is_exempt(current):", "if False:", "L1.1 L1.2"),
+    Mutant("目标变成应用也照杀", WATCHDOG, "if is_claude(current) or is_exempt(current):", "if is_claude(current):", "L1.2"),
+    # 别的用户的进程
+    Mutant("别的用户的进程不进表", WATCHDOG, "self.process(pid) or self._link(pid)", "self.process(pid)", "I1"),
+    Mutant("祖先链穿不过别的用户", WATCHDOG, "while parent and parent.pid not in seen:",
+           "while parent and parent.pid not in seen and not parent.link_only:", "L2.1"),
+    Mutant("找 claude 穿不过别的用户", WATCHDOG, "if child.pid not in seen]", "if child.pid not in seen and not child.link_only]", "L2.2"),
+    Mutant("击杀范围穿不过别的用户", WATCHDOG, "(child.link_only or child.started >= started_floor)", "child.started >= started_floor", "L2.3"),
+    Mutant("别的用户的进程进了可杀名单", WATCHDOG, "            if process.link_only:\n                continue\n", "", "L2.5"),
+    Mutant("别的用户的 claude 不护祖先", WATCHDOG, "for claude in claude_like:", "for claude in claudes.values():", "L2.4"),
+    Mutant("别的用户的 claude 当会话根", WATCHDOG, "for process in claude_like if not process.link_only}", "for process in claude_like}", "L2.4"),
+    Mutant("launchd 进表后孤儿丢了", WATCHDOG, "if parent is None or parent.link_only or", "if parent is None or", "L2.6"),
+    Mutant("记录把别的用户列成祖先", WATCHDOG, " or ancestor.link_only:", ":", "L2.6"),
+    # 空的环境变量
+    Mutant("DRY_RUN 空串当没设", WATCHDOG, "raw = os.environ.get(name)\n    if raw not in", "raw = os.environ.get(name) or None\n    if raw not in",
+           "DRY_RUN=（"),
+    Mutant("ONLY_CLAUDE_PID 空串和 0 当没设", WATCHDOG, "    if raw is None:\n        return None\n",
+           '    if raw in (None, "", "0"):\n        return None\n', "ONLY_CLAUDE_PID=（ ONLY_CLAUDE_PID=0（"),
+    Mutant("FAKE_FILE 空串走真机", WATCHDOG, """    if fake == "":
+        raise StartError(f"{FAKE_ENV} 设成了空串")
+    return LiveSystem() if fake is None""", "    return LiveSystem() if not fake", "F7"),
+    # 启动时间
+    Mutant("整表扫描不比启动时间", WATCHDOG, " or process.started < parent.started:", ":", "L4.1 L4.2"),
+    Mutant("击杀范围不比启动时间", WATCHDOG, "(child.link_only or child.started >= started_floor)", "True", "L4.3"),
+    Mutant("穿过别的用户时丢了时间下限", WATCHDOG, "started_floor if child.link_only else child.started", "child.started", "L4.3"),
+    Mutant("fork 时不比启动时间", WATCHDOG, "child.started >= parent.started and ", "", "L4.4"),
+    Mutant("fork 时不比父进程", WATCHDOG, "child.ppid == parent.pid and ", "", "L4.5"),
+    Mutant("父 pid 换人后不按孤儿认", WATCHDOG, "owner = self._owners.get(process.identity)\n",
+           "owner = None if parent and not parent.link_only else self._owners.get(process.identity)\n", "L4.6"),
+    # 出错、成环、自己
+    Mutant("出错后不放回候选", WATCHDOG, "self._struck.difference_update(victim.identity for _, victims in strikes for victim in victims)",
+           "pass", "L5.1 L5.2"),
+    Mutant("祖先链不防环", WATCHDOG, "while parent and parent.pid not in seen:", "while parent:", "L6.1 L6.2"),
+    Mutant("找 claude 不防环", WATCHDOG, "if child.pid not in seen]", "]", "L6.3"),
+    Mutant("击杀范围不防环", WATCHDOG, "if child.pid not in seen and (", "if (", "L6.3"),
+    Mutant("可杀集合不排除自己", WATCHDOG, "protected = {os.getpid()}", "protected = set()", "L7.1"),
+    Mutant("击杀范围不排除自己", WATCHDOG, " and member.pid != os.getpid():", ":", "L7.2"),
+    # 受保护应用是边界
+    Mutant("应用里开出来的照归会话", WATCHDOG, "if pid in claudes or is_protected_app(table[pid]):", "if pid in claudes:", "L8.1 L8.4"),
+    Mutant("fork 时经应用照记", WATCHDOG, "elif is_protected_app(parent):", "elif False:", "L8.3"),
+    Mutant("击杀范围越过受保护应用", WATCHDOG, "            if is_protected_app(member):\n                continue\n", "", "S5.7 L8.6"),
+    Mutant("补刀不看是否隔着应用", WATCHDOG, "if not self._is_behind_app(member):", "if True:", "L8.5"),
+    Mutant("隔着应用的判定不在 claude 处停", WATCHDOG, "            if is_claude(ancestor):\n", "            if False:\n", "C8"),
+    Mutant("重扫后上层变成应用照杀", WATCHDOG, "elif self._is_behind_app(current):", "elif False:", "L8.7"),
+    # once 默认只看
+    Mutant("once 默认真杀", WATCHDOG, "args.dry_run or not args.kill", "args.dry_run", "L9.1 L9.2"),
+    Mutant("--kill 盖过 --dry-run", WATCHDOG, "args.dry_run or not args.kill", "not args.kill", "L9.3"),
+    Mutant("--kill 盖过环境变量", WATCHDOG, 'dry_run=_env_flag("MEM_WATCHDOG_DRY_RUN") or dry_run', "dry_run=dry_run", "L9.4"),
     # 通知 hook
     Mutant("不看归属", NOTICE_PY, '(kill["claude_pid"], kill["claude_started"]) == claude]', "claude]", "3.1"),
     Mutant("归属只比 pid", NOTICE_PY, '(kill["claude_pid"], kill["claude_started"]) == claude]', 'kill["claude_pid"] == claude[0]]', "3.2"),

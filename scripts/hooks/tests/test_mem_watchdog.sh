@@ -74,7 +74,8 @@ fake() {  # $1 帧列表（Python 表达式）；顺带清掉上一个用例的�
   rm -rf "${T:?}/state" "$FAKE" "$FAKE.actions"
   "$PY" "$T/dsl.py" "$1" "$FAKE"
 }
-once() { RC=0; MEM_WATCHDOG_FAKE_FILE="$FAKE" "$PY" "$WATCHDOG" once --top 99 "$@" > "$T/out.json" 2> "$T/err" || RC=$?; }
+look() { RC=0; MEM_WATCHDOG_FAKE_FILE="$FAKE" "$PY" "$WATCHDOG" once --top 99 "$@" > "$T/out.json" 2> "$T/err" || RC=$?; }
+once() { look --kill "$@"; }
 resident() { RC=0; MEM_WATCHDOG_FAKE_FILE="$FAKE" "$PY" "$WATCHDOG" run > "$T/out.json" 2> "$T/err" || RC=$?; }
 
 cat > "$T/check.py" <<'PYEOF'
@@ -236,7 +237,7 @@ app 9 no "$XCODE/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-fro
 app 0 yes "$XCODE/MacOS/Xcode"
 app 0 yes "$XCODE/Applications/Instruments.app/Contents/MacOS/Instruments"
 fake '[F(base(task_mb=9000) + [P(700, 121, 3, "/Applications/Numbers.app/Contents/MacOS/Numbers"), P(701, 700, 3), P(702, 121, 3, "node"), P(703, 121, 3)])]'; once
-check "S5.7 目标的后代里有被排除的：只跳过它（和路径取不到的），其余照杀，不算放弃" 'signaled == {121, 701, 703} and not aborted and struck == [("R1", 121)]'
+check "S5.7 目标的后代里有应用：它和它的子树不发信号，取不到路径的只跳过自己，其余照杀，不算放弃" 'signaled == {121, 703} and not aborted and struck == [("R1", 121)]'
 fake '[F([dict(p, ignores_term=True) if p["pid"] == 121 else p for p in base(task_mb=9000)] + [P(700, 121, 3, "/Applications/Numbers.app/Contents/MacOS/Numbers", born=3)])]'; once
 check "S5.8 宽限期里才打开的应用同样不补 SIGKILL" 'signals == [("SIGTERM", 121), ("SIGKILL", 121)]'
 
@@ -298,7 +299,8 @@ check "F3 一轮出错不退出，下一轮照杀" 'struck == [("R1", 121)]'
 check "F4 同一个故障只记一次日志，带 traceback" 'err.count("这一轮出错") == 1 and "KeyError" in err'
 fake '[F(base(task_mb=9000))]'; mkdir -p "$T/state/kills.jsonl"; once; rmdir "$T/state/kills.jsonl"
 check "F5 记录写不进去照杀，且留日志" 'signaled == {121} and "写不进去" in err'
-for bad in MEM_WATCHDOG_CAP_GB=0 MEM_WATCHDOG_CAP_GB=6G MEM_WATCHDOG_TICK=0 MEM_WATCHDOG_DRY_RUN=true; do
+for bad in MEM_WATCHDOG_CAP_GB=0 MEM_WATCHDOG_CAP_GB=6G MEM_WATCHDOG_TICK=0 MEM_WATCHDOG_DRY_RUN=true MEM_WATCHDOG_DRY_RUN= \
+  MEM_WATCHDOG_ONLY_CLAUDE_PID= MEM_WATCHDOG_ONLY_CLAUDE_PID=0 MEM_WATCHDOG_ONLY_CLAUDE_PID=abc; do
   fake '[F(base(task_mb=9000))]'; : > "$T/out.json"
   ( export "${bad?}"; once; exit "$RC" ); rc=$?
   expect "F6 旋钮不合法就退出、什么都不做：${bad}（rc=${rc}）" [ "$rc" = 2 ]
@@ -349,6 +351,125 @@ expect "K3 once 不写压力日志，免得搅乱常驻进程的时间线" [ ! -
 fake '[F(base(task_mb=9000), 2, 18), F(base(mcp_mb=9000), 2, 18, now=2)]'; mkdir -p "$T/state/pressure.log"; resident; rmdir "$T/state/pressure.log"
 check "K4 压力日志写不进去不耽误杀" 'struck == [("R1", 121), ("R1", 111)] and signaled == {121, 111}'
 
+# 判别力全靠这条：改坏的副本要是把空串当「没设」就会去读真机，所以限定一个不存在的会话、不带 --kill
+RC=0; MEM_WATCHDOG_FAKE_FILE= MEM_WATCHDOG_ONLY_CLAUDE_PID=99999999 "$PY" "$WATCHDOG" once > "$T/out.json" 2> "$T/err" || RC=$?
+expect "F7 假数据文件设成空串：报错退出，不退回去读真机（rc=${RC}）" [ "$RC" = 2 ]
+
+# ---- L 击杀边界 ----
+# 下手那一轮的时刻：判定扫表 1 → 读占用 1.5 → 重扫 2 → 复查与 SIGTERM 2.5 → 宽限后重扫 3 → SIGKILL 3.5
+APP=/Applications/Numbers.app/Contents/MacOS/Numbers
+patched() {  # $1 进程表表达式 · $2 pid · $3 要覆盖的字段
+  printf '[dict(p, %s) if p["pid"] == %s else p for p in %s]' "$3" "$2" "$1"
+}
+HUGE_TASK='base(task_mb=9000)'
+
+# L1 原地 exec：pid 和启动时间都不变
+fake "[F($(patched "$HUGE_TASK" 121 'becomes=[2.5, dict(exe=CLAUDE)]'))]"; once
+check "L1.1 重扫之后目标 exec 成 claude：一个信号都不发，记录写明原因" 'not actions and aborted == [121] and "目标自己" in kills[0]["aborted"]'
+fake "[F($(patched "$HUGE_TASK + [P(700, 121, 3)]" 121 "becomes=[1.5, dict(exe='$APP')]"))]"; once
+check "L1.2 目标 exec 成受保护应用：它的孩子也不杀，不记成已杀" 'not actions and aborted == [121] and "目标自己" in kills[0]["aborted"]'
+for becomes in 'CLAUDE' "'$APP'"; do
+  fake "[F($HUGE_TASK + [P(700, 121, 3, becomes=[2.5, dict(exe=$becomes)])])]"; once
+  check "L1.3 后代在 SIGTERM 之前 exec 成 ${becomes##*/}：不发给它" '("SIGTERM", 121) in signals and 700 not in signaled'
+  fake "[F($(patched "$HUGE_TASK + [P(700, 121, 3, ignores_term=True, becomes=[3.5, dict(exe=$becomes)])]" 121 'ignores_term=True'))]"; once
+  check "L1.4 后代在 SIGKILL 之前 exec 成 ${becomes##*/}：不补给它" 'sorted(signals) == [("SIGKILL", 121), ("SIGTERM", 121), ("SIGTERM", 700)]'
+done
+
+# L2 别的用户的进程只用来连父子关系
+ROOT='P(99, 121, 3, "sudo", link_only=True)'
+fake "[F($HUGE_TASK + [$ROOT, P(130, 99, 90, CLAUDE), P(131, 130, 3)])]"; once
+check "L2.1 两个 claude 之间隔着 sudo：中间的脚本和外壳仍是内层会话的祖先" 'not kills and not signals and not killable & {99, 120, 121} and 131 in killable'
+fake "[F($HUGE_TASK + [P(99, 121, 3, 'sudo', link_only=True, born=2), P(130, 99, 90, CLAUDE, born=2)])]"; once
+check "L2.2 下手前隔着 sudo 冒出 claude：整个放弃" 'aborted == [121] and not actions'
+fake "[F($HUGE_TASK + [$ROOT, P(701, 99, 3)])]"; once
+check "L2.3 穿过 sudo 的后代跟着目标处理，sudo 自己不发信号、不进任何名单" 'signaled == {121, 701} and not {99, 701} & (killable | exempt) and 99 not in exempt'
+fake "[F($HUGE_TASK + [P(99, 121, 3, 'claude', link_only=True)])]"; once
+check "L2.4 别的用户名下的 claude 一样护住祖先，但不当会话根" 'not kills and not signals and once["claude_pids"] == [100]'
+fake "[F(base() + [P(99, 100, 9000, 'sudo', link_only=True)], pressure=4)]"; once
+check "L2.5 claude 直接拉起的别的用户的进程：不读占用、不可杀" 'not kills and not signals and 99 not in killable | exempt'
+LAUNCHD='P(0, 0, 0, "kernel_task", link_only=True), P(1, 0, 0, "launchd", link_only=True)'
+fake "[F(base() + [$LAUNCHD]), F(without(base(), 120, 121, 122) + [$LAUNCHD, P(121, 1, 9000)], now=2)]"; resident
+check "L2.6 launchd 在表里时孤儿照认，记录里不把它列成祖先" 'struck == [("R1", 121)] and kills[0]["claude_pid"] == 100 and kills[0]["ancestors"] == []'
+
+# L4 启动时间早于父进程的不是它的孩子
+TORN='base() + [P(300, 120, 10, started=9000), P(301, 300, 9000, started=200)]'
+fake "[F($TORN)]"; once
+check "L4.1 孩子比父进程老（父 pid 复用）：不算后代" 'not kills and not signals and 301 not in killable'
+fake "[F($(patched "$TORN" 301 'footprint_mb=10')), F(base() + [P(301, 1, 9000, started=200)], now=2)]"; resident
+check "L4.2 读到过一次假亲子关系，不会因此记成孤儿" 'not kills and not signals'
+NEWER_TASK="$(patched "$HUGE_TASK" 121 'started=500')"
+fake "[F($NEWER_TASK + [P(700, 121, 3, started=200), P(99, 121, 3, 'sudo', link_only=True), P(701, 99, 3, started=200)])]"; once
+check "L4.3 击杀范围里同样丢掉比目标还老的「孩子」，隔着别的用户的进程也一样" 'signaled == {121}'
+OLD_PARENT='base() + [P(125, 120, 2, "/bin/zsh", started=500)]'
+fake "[F($OLD_PARENT), F($OLD_PARENT + [P(126, 125, started=200)], forked=[125]), F($OLD_PARENT + [P(126, 1, 9000, started=200)], now=2)]"; resident
+check "L4.4 fork 时看到的比父进程老的不记" 'not kills and not signals'
+fake '[F(base()), F(base() + [P(511, 1, started=5, listed_under=120)], forked=[120]), F(base() + [P(511, 1, 9000, started=5)], now=2)]'; resident
+check "L4.5 列名单后 pid 换了主人（父进程对不上）的不记" 'not kills and not signals'
+fake '[F(base() + [P(123, 120)]), F(without(base(), 120, 121, 122) + [P(120, 1, started=99), P(123, 120, 9000)], now=2)]'; resident
+check "L4.6 见过的后代，父 pid 被别人拿走后仍按孤儿认" 'struck == [("R1", 123)]'
+
+# L5 SIGTERM 之后出错，目标不能从此免杀
+TWO_STUBBORN="$(patched "$(patched 'base(task_mb=9000, mcp_mb=8000)' 121 'ignores_term=True')" 111 'ignores_term=True')"
+fake "[F($TWO_STUBBORN, notify_fails=True), F($TWO_STUBBORN, now=60)]"; resident
+check "L5.1 通知出错打断了补刀：下一轮重新处理没收到 SIGKILL 的" '("SIGKILL", 111) in signals and "这一轮出错" in err'
+STUBBORN_TASK="$(patched "$HUGE_TASK" 121 'ignores_term=True')"
+fake "[F($STUBBORN_TASK, scan_fails=3), F($STUBBORN_TASK, now=60)]"; resident
+check "L5.2 宽限期后读不到进程表：下一轮重新处理" '("SIGKILL", 121) in signals'
+
+# L6 ppid 成环。用 alarm 兜住：改坏的副本会死循环
+bounded() {
+  RC=0; MEM_WATCHDOG_FAKE_FILE="$FAKE" perl -e 'alarm 8; exec @ARGV' "$PY" "$WATCHDOG" once --kill --top 99 > "$T/out.json" 2> "$T/err" || RC=$?
+}
+fake "[F($(patched 'base(task_mb=9000)' 100 'ppid=121'))]"; bounded
+expect "L6.1 claude 的祖先链成环：照常返回（rc=${RC}）" [ "$RC" = 0 ]
+fake "[F($(patched 'base()' 10 'ppid=1') + [P(0, 0, 0, 'kernel_task', link_only=True), P(1, 0, 0, 'launchd', link_only=True)])]"; bounded
+expect "L6.2 pid 0 的父进程是它自己：照常返回（rc=${RC}）" [ "$RC" = 0 ]
+fake "[F($(patched "$HUGE_TASK + [P(700, 121, 3)]" 121 'becomes=[1.5, dict(ppid=700)]'))]"; bounded
+expect "L6.3 重扫读到撕裂的 ppid、目标和后代成环：照常返回（rc=${RC}）" [ "$RC" = 0 ]
+check "L6.3 环里每个进程只处理一次" 'sorted(signals) == [("SIGTERM", 121), ("SIGTERM", 700)]'
+
+# L7 从会话里手工跑时看门狗自己也是后代。bash 写好假数据后 exec 成看门狗，pid 不变
+as_descendant() {  # $1 进程表表达式，里面的 SELF 换成看门狗自己的 pid
+  rm -rf "${T:?}/state" "$FAKE" "$FAKE.actions"
+  RC=0
+  bash -c '"$1" "$2" "[F(${5//SELF/$$}, pressure=4)]" "$3" && MEM_WATCHDOG_FAKE_FILE="$3" exec "$1" "$4" once --kill --top 99' \
+    _ "$PY" "$T/dsl.py" "$FAKE" "$WATCHDOG" "$1" > "$T/out.json" 2> "$T/err" || RC=$?
+}
+as_descendant 'base() + [P(SELF, 120, 9000)]'
+check "L7.1 看门狗自己最大、系统危急：不在可杀集合里" 'not kills and not signals and killable == {110, 111, 120, 121, 122}'
+as_descendant 'base(task_mb=9000) + [P(SELF, 121, 3)]'
+check "L7.2 看门狗是目标的后代：不给自己发信号" 'signaled == {121}'
+
+# L8 受保护应用是边界：经它开出来的整棵子树都不算会话的
+IDE="base() + [P(800, 120, 300, '$APP'), P(801, 800, 2, '/bin/zsh')]"
+fake "[F($IDE + [P(802, 801, 9000)], pressure=4)]"; MEM_WATCHDOG_CRIT_FLOOR_GB=8 once
+check "L8.1 应用终端里手工跑的东西不可杀" 'not kills and not signals and not {801, 802} & killable and 800 in exempt'
+fake "[F($IDE + [P(130, 801, 90, CLAUDE), P(131, 130, 9000)])]"; once
+check "L8.2 应用里的 claude 仍单独认，它的后代照常可杀" 'struck == [("R1", 131)] and kills[0]["claude_pid"] == 130'
+fake "[F(base() + [P(800, 120, 300, '$APP')]), F($IDE, forked=[800]), F(base() + [P(801, 1, 9000)], now=2)]"; resident
+check "L8.3 fork 时经应用看到的不记，应用退出后也不杀" 'not kills and not signals'
+fake "[F($IDE), F(base() + [P(801, 1, 9000)], now=2)]"; resident
+check "L8.4 整表扫描经应用看到的同样不记" 'not kills and not signals'
+fake "[F($(patched "$HUGE_TASK + [P(700, 121, 3, ignores_term=True)]" 121 "ignores_term=True, becomes=[3, dict(exe='$APP')]"))]"; once
+check "L8.5 宽限期里目标变成应用：它和它的子进程都不补 SIGKILL" 'sorted(signals) == [("SIGTERM", 121), ("SIGTERM", 700)]'
+fake "[F($STUBBORN_TASK + [P(700, 121, 3, '$APP', born=3), P(701, 700, 3, born=3)])]"; once
+check "L8.6 宽限期里才开的应用，它的子进程不补 SIGKILL" 'signals == [("SIGTERM", 121), ("SIGKILL", 121)]'
+
+fake "[F($(patched "$HUGE_TASK" 120 "becomes=[1.5, dict(exe='$APP')]"))]"; once
+check "L8.7 重扫时目标的上层已经是应用：放弃并留记录" 'not actions and aborted == [121]'
+
+# L9 once 默认只看
+fake "[F($HUGE_TASK)]"; look
+check "L9.1 once 不带开关：照常判定和记录，不发信号" 'struck == [("R1", 121)] and not actions and kills[0]["dry_run"] is True and once["dry_run"] is True'
+fake "[F($HUGE_TASK)]"; MEM_WATCHDOG_DRY_RUN=0 look
+check "L9.2 环境变量写 0 也不能让不带开关的 once 动手" 'not actions'
+fake "[F($HUGE_TASK)]"; look --kill --dry-run
+check "L9.3 --kill 和 --dry-run 同时给：不杀" 'not actions'
+fake "[F($HUGE_TASK)]"; MEM_WATCHDOG_DRY_RUN=1 look --kill
+check "L9.4 环境变量空跑压过 --kill" 'not actions'
+fake "[F($HUGE_TASK)]"; MEM_WATCHDOG_DRY_RUN=0 look --kill
+check "L9.5 --kill 真杀" 'signaled == {121} and once["dry_run"] is False'
+
 # ---- I 真机读数（只读，不杀） ----
 "$PY" - "$WATCHDOG" "$T/mapped" <<'PYEOF'
 import importlib.util, mmap, os, subprocess, sys, time
@@ -380,7 +501,12 @@ assert system.process(child.pid) is None, "僵尸进程不该算活着"
 child.wait()
 level, free_pct = system.pressure()
 assert level in (1, 2, 4) and 0 <= free_pct <= 100, (level, free_pct)
-assert system.process(1) is None, "读不到详情的 root 进程不该出现"
+assert system.process(1) is None, "读不到详情的 root 进程不该当普通进程读出来"
+table = system.processes()
+launchd = table[1]
+assert launchd.link_only and launchd.ppid == 0 and launchd.exe == "launchd" and launchd.started == 0, launchd
+assert not table[os.getpid()].link_only and table[os.getpid()].ppid == os.getppid(), table[os.getpid()]
+assert child.pid not in table, "已退出的不该以任何形式留在表里"
 PYEOF
 expect "I1 真机读数：进程信息、footprint 增量、命令行不带环境变量、僵尸不算活、压力读数、量的不是 RSS" [ $? = 0 ]
 
@@ -453,7 +579,7 @@ PYEOF
   expect "J2 空跑后超限的进程还活着" is_alive "$hog"
 
   rm -rf "${T:?}/state"; rm -f "$T/osascript.log"
-  "$PY" "$WATCHDOG" once > "$T/out.json" 2> "$T/err"
+  "$PY" "$WATCHDOG" once --kill > "$T/out.json" 2> "$T/err"
   expect "J3 超限的进程被杀" wait_until 20 is_gone "$hog"
   expect "J4 同一个外壳下的 sleep 还活着" is_alive "$sleeper"
   expect "J5 claude 还活着" is_alive "$claude"

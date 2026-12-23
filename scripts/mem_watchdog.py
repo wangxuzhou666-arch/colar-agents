@@ -7,18 +7,21 @@
 量什么：phys_footprint（libproc 的 proc_pid_rusage），不是 RSS。被压缩和换出去的页不算进 RSS，出事的进程 RSS 看着正常、
   footprint 已经是内存条的两倍。读数和表都走 ctypes，一次子进程都不起：机器颠簸时 fork 一个 ps 本身就可能卡住。
 
-谁可以杀（安全边界）：claude 进程的后代，减去下面四种。claude 自己拉起的 MCP server 这类长驻子进程也是后代，同样可杀；
-  看门狗自己由 launchd 拉起，不是任何 claude 的后代，不在集合里。
+谁可以杀（安全边界）：claude 进程的后代，减去下面几种。claude 自己拉起的 MCP server 这类长驻子进程也是后代，同样可杀；
+  常驻的看门狗由 launchd 拉起，不在集合里；从会话里手工跑时它认出自己并排除。
   · 所有 claude 进程。只看可执行文件是谁，不看命令行：文件名是 claude / claude.exe（VSCode 扩展的 native-binary/claude、npm 装的
     bin/claude.exe），或路径形如 …/claude/versions/<版本号>（原生安装器，文件名就是版本号）。`python3 ~/.claude/x.py`、带
     `--project claude` 的命令都不是 claude。会话跑着时扩展自动更新会删掉旧目录，路径就取不到了，这时退回内核记的可执行文件短名；
     不退回的话，它会突然变成「不是 claude」。
   · 任何一个 claude 的祖先，不只是最外层那个：跑 `claude -p` 的脚本既是外层会话的后代，又是内层会话的祖先，杀它等于杀内层会话。
+    两者之间隔着别的用户的进程（sudo、login）也算：那种进程读不到详情，但 ppid 和短名读得到，只用来连父子关系。
   · 真实可执行文件在 /Applications、/System/Applications 或本用户的 ~/Applications 下某个 .app 包里的：可能是用户正开着、有未保存内容
-    的窗口。只有这三个目录，别处的 .app 照杀（测试拉起的无头浏览器装在 ~/Library/Caches 下）。
+    的窗口。它是一道边界：经它开出来的整棵子树（IDE 终端里用户手工跑的东西）都不可杀，子树里的 claude 仍单独认，
+    它的后代照常可杀。只有这三个目录，别处的 .app 照杀（测试拉起的无头浏览器装在 ~/Library/Caches 下）。
     例外：路径经过应用包的 Contents/Developer/ 的不受保护，那是 Xcode 的工具链目录，/usr/bin/python3、git、clang、swiftc 的真身都在
     里面。保护的目的是不杀有未保存内容的图形应用，命令行工具链不是；而用系统自带的 Python 跑的脚本一样会失控。
   · 取不到可执行文件路径的（刚退出，或文件已被删）。
+  启动时间早于父进程的不算它的孩子（扫描途中父 pid 被复用）；只在往下找后代时这么判，往上护祖先时不判，两边都偏向不杀。
   孤儿：曾被直接看到是 claude 后代的进程，父进程退出、被 launchd 收养后仍然可杀，这是有意的——后台起的失控脚本在外壳退出后正是
     这种形态。按（pid，启动时间）记，pid 复用不会误认。从没直接看到过的 launchd 子进程一律不算，哪怕它和已知后代同一个进程组。
     `nohup … &` 的外壳只活十几毫秒，一轮一次的扫描看不到，所以订阅 claude 和它所有后代的 fork 事件，一 fork 就去看一眼生了谁。
@@ -28,12 +31,14 @@
   R2 压力等级为 4（危急）→ 杀集合里最大的一个，前提是不小于 MEM_WATCHDOG_CRIT_FLOOR_GB；任何一次击杀后冷却
      MEM_WATCHDOG_COOLDOWN 秒再考虑下一个（内存释放要时间，不等会连着错杀）。等级 2（警告）不杀。
   杀法：下手前重扫一遍，目标和它的后代先 SIGTERM，最多等 3 秒，还活着的 SIGKILL。兄弟进程不动，也不按进程组杀（MCP server 的组长是
-    VSCode）。每次发信号前逐个核对启动时间，对不上（pid 换了主人）就不发。后代里有 claude → 整个放弃这次击杀，记一条带 aborted 的
-    记录；后代里有上面第三、四种 → 只跳过它，其余照杀。
+    VSCode）。每次发信号前逐个重读：启动时间对不上（pid 换了主人），或原地 exec 成了 claude / 受保护的程序，就不发。后代里有
+    claude，或目标自己已经变成 claude / 受保护的程序、它的上层变成了受保护应用 → 整个放弃这次击杀，记一条带 aborted 的记录；后代里有受保护应用 → 跳过它和它的
+    子树，取不到路径的只跳过它自己，其余照杀。
 
 子命令：
   run                常驻，每 MEM_WATCHDOG_TICK 秒一轮
-  once [--dry-run] [--top N]   只跑一轮，读数、可杀集合里最大的 N 个、会杀谁，以 JSON 打到 stdout
+  once [--kill] [--dry-run] [--top N]   只跑一轮，读数、可杀集合里最大的 N 个、会杀谁，以 JSON 打到 stdout。
+                     默认不发信号；带 --kill 才真杀，此时 --dry-run 或 MEM_WATCHDOG_DRY_RUN=1 任一个仍能拦住
   status             常驻在不在跑、最近的击杀、此刻占用前几名
 
 击杀记录：$MEM_WATCHDOG_DIR/kills.jsonl，一行一条，发信号之前落盘（hooks/mem_kill_notice.sh 在命令结束的瞬间就来读，晚写它就看不到）。
@@ -46,14 +51,23 @@
   MEM_WATCHDOG_DRY_RUN（1 = 照常判定和记录，不发信号、不弹通知）· MEM_WATCHDOG_DIR（~/.cache/mem-watchdog）·
   MEM_WATCHDOG_ONLY_CLAUDE_PID（只管这一个 claude 的后代；真杀的测试靠它不碰别的会话）·
   MEM_WATCHDOG_FAKE_FILE（测试注入：假数据文件，形状见 FakeSystem；这个模式下绝不碰真进程）。
-  值不合法就报错退出，不回落默认：把 DRY_RUN=true 当成「没开空跑」会真杀。
+  值不合法就报错退出，不回落默认：把 DRY_RUN=true 当成「没开空跑」会真杀。DRY_RUN、ONLY_CLAUDE_PID、FAKE_FILE 设了但为空也算
+  不合法（空串当「没设」分别意味着真杀、管全部会话、碰真进程）。
 
 已知限制：
   · 常驻进程起来之前（或重启期间）就已经成了孤儿的进程不管。once / status 是单次扫描，同样看不到它们。
   · 机器负载高时孤儿偶尔会漏记（负载 10 左右实测 179 次漏 2 次）：外壳 fork 完几乎立刻退出，赶不上在它退出前看一眼。漏了只是不杀，
     不会错杀。
   · Safari 的真身在系统的 Cryptexes 卷里，不在那三个目录下，所以不受保护；用 open 打开的本来就不是会话的后代，不受影响。
-  · 以 `node cli.js` 形式跑的旧版 CLI 不认（可执行文件是 node），它名下的进程不受管。
+  · 以 `node cli.js` 形式跑的旧版 CLI 不认（可执行文件是 node）。它在最外层时名下的进程不受管；它是某个原生 claude 的后代时，
+    它和它名下的进程跟普通后代一样可杀。
+  · 可执行文件名形如 7.7.7、路径又取不到的非 claude 程序会被认成 claude。
+  · 重扫后不重读占用：读数之后已经降下来的目标照样会杀。
+  · 「重读身份 → 发信号」之间仍有极短的空档，系统不提供原子操作。宽限期重扫之后才 exec 成 claude 的后代，它的祖先照样补 SIGKILL。
+  · claude 起过的 tmux server，之后用户在里面开的窗格一直可杀，直到看门狗重启。
+  · 应用包里的无界面用法（Blender、LibreOffice、无头 Chrome）吃满内存也不管，从应用包里的命令行工具拉起的子进程同样不管。
+  · 应用边界靠路径认：应用自更新删掉旧文件后路径取不到，它本身仍不杀，但挡不住它的子进程。
+  · 别的用户的进程读不到启动时间，经过它们的父子关系只能部分校验。
   · claude 进程自己不受管。它内嵌的 grep / find 也是同一个可执行文件，一并放过。
   · R1 看单个进程：一群各占 2G 的 worker 只有到系统危急时才由 R2 逐个处理。
 """
@@ -108,10 +122,19 @@ def _positive_knob(name: str, default: float) -> float:
 
 
 def _env_flag(name: str) -> bool:
-    raw = os.environ.get(name, "")
-    if raw not in ("", "0", "1"):
+    raw = os.environ.get(name)
+    if raw not in (None, "0", "1"):
         raise StartError(f"{name}={raw!r} 只认 0 / 1")
     return raw == "1"
+
+
+def _env_pid(name: str) -> Optional[int]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise StartError(f"{name}={raw!r} 不是进程号")
+    return int(raw)
 
 
 class Config(NamedTuple):
@@ -124,13 +147,12 @@ class Config(NamedTuple):
 
     @classmethod
     def from_env(cls, dry_run: bool = False) -> "Config":
-        only = knob("MEM_WATCHDOG_ONLY_CLAUDE_PID", 0)
         return cls(tick_sec=_positive_knob("MEM_WATCHDOG_TICK", 2),
                    cap_bytes=_positive_knob("MEM_WATCHDOG_CAP_GB", 6) * GB,
                    crit_floor_bytes=knob("MEM_WATCHDOG_CRIT_FLOOR_GB", 1) * GB,
                    cooldown_sec=knob("MEM_WATCHDOG_COOLDOWN", 10),
                    dry_run=_env_flag("MEM_WATCHDOG_DRY_RUN") or dry_run,
-                   only_claude_pid=int(only) or None)
+                   only_claude_pid=_env_pid("MEM_WATCHDOG_ONLY_CLAUDE_PID"))
 
 
 def state_dir() -> Path:
@@ -150,6 +172,7 @@ class Process(NamedTuple):
     ppid: int
     started: int     # 微秒
     exe: str         # 真实可执行文件的绝对路径；取不到路径时是内核记的短名（不带斜杠）
+    link_only: bool = False     # 别的用户的进程：只有 ppid 和短名可信（启动时间记 0），只用来连父子关系
 
     @property
     def identity(self) -> Identity:
@@ -168,10 +191,14 @@ APP_ROOTS = ("/Applications/", "/System/Applications/", os.path.realpath(os.path
 TOOLCHAIN_DIR = ".app/Contents/Developer/"
 
 
+def is_protected_app(process: Process) -> bool:
+    is_in_app = process.exe.startswith(APP_ROOTS) and ".app/" in process.exe
+    return is_in_app and TOOLCHAIN_DIR not in process.exe
+
+
 def is_exempt(process: Process) -> bool:
     has_path = process.exe.startswith("/")
-    is_in_app = process.exe.startswith(APP_ROOTS) and ".app/" in process.exe
-    return not has_path or (is_in_app and TOOLCHAIN_DIR not in process.exe)
+    return not has_path or is_protected_app(process)
 
 
 class _BsdInfo(ctypes.Structure):
@@ -183,6 +210,13 @@ class _BsdInfo(ctypes.Structure):
                 + [("nice", ctypes.c_int32), ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)])
 
 
+class _BsdShortInfo(ctypes.Structure):
+    """<sys/proc_info.h> 的 struct proc_bsdshortinfo。"""
+    _fields_ = ([(name, ctypes.c_uint32) for name in ("pid", "ppid", "pgid", "status")]
+                + [("comm", ctypes.c_char * 16)]
+                + [(name, ctypes.c_uint32) for name in ("flags", "uid", "gid", "ruid", "rgid", "svuid", "svgid", "rfu")])
+
+
 class _RusageV0(ctypes.Structure):
     """<sys/resource.h> 的 struct rusage_info_v0。"""
     _fields_ = ([("uuid", ctypes.c_uint8 * 16)]
@@ -192,8 +226,8 @@ class _RusageV0(ctypes.Structure):
 
 
 class LiveSystem:
-    """真机。别的用户（含 root）的进程读不到详情，不会出现在表里，所以也永远不会被杀。"""
-    PROC_PIDTBSDINFO, PROC_PPID_ONLY = 3, 6
+    """真机。别的用户（含 root）的进程读不到详情，在表里只占一个 link_only 的位置，永远不会被杀。"""
+    PROC_PIDTBSDINFO, PROC_PPID_ONLY, PROC_PIDT_SHORTBSDINFO = 3, 6, 13
     CTL_KERN, KERN_PROCARGS2 = 1, 49
     ARGS_BUFFER_BYTES = 1 << 20     # = kern.argmax；给小了内核直接报错或截掉开头
     MAX_PIDS = 16384
@@ -220,8 +254,16 @@ class LiveSystem:
         count = self._libproc.proc_listallpids(pids, ctypes.sizeof(pids))
         if count <= 0:
             raise OSError(ctypes.get_errno(), "proc_listallpids 失败")
-        found = (self.process(pid) for pid in pids[:count])
+        found = (self.process(pid) or self._link(pid) for pid in pids[:count])
         return {process.pid: process for process in found if process}
+
+    def _link(self, pid: int) -> Optional[Process]:
+        """读不到详情时只取父子关系。已退出的和僵尸这里也读不到。"""
+        info = _BsdShortInfo()
+        size = ctypes.sizeof(info)
+        if self._libproc.proc_pidinfo(pid, self.PROC_PIDT_SHORTBSDINFO, ctypes.c_uint64(0), ctypes.byref(info), size) != size:
+            return None
+        return Process(pid, info.ppid, 0, info.comm.decode(errors="replace"), link_only=True)
 
     def children(self, pid: int) -> List[Process]:
         """只问内核「谁的父进程是它」，比整表扫描快几十倍；外壳 fork 完几毫秒就退出，整表扫描赶不上。"""
@@ -306,7 +348,10 @@ class FakeSystem:
 
     帧：now（虚拟秒）· forked（有它就是 fork 醒来：哪些 pid 刚 fork 过）· pressure · free_pct · processes。
     进程：pid · ppid · started · exe · footprint_mb，可选 command（默认等于 exe）·
-      vanished（表里有、读数时已经没了）· ignores_term（只有 SIGKILL 杀得死）· born / gone（何时出现 / 消失）。
+      vanished（表里有、读数时已经没了）· ignores_term（只有 SIGKILL 杀得死）· born / gone（何时出现 / 消失）·
+      link_only（别的用户的进程：只在整表扫描里出现）· listed_under（问这个 pid 的孩子时也把它列出来，模拟列名单后 pid 换了主人）·
+      becomes（[时刻, {字段}]：到点起覆盖这些字段而身份不变，用来表达原地 exec 和读到撕裂的 ppid）。
+    帧还可带 scan_fails（这一帧第几次扫表抛 OSError）· notify_fails（发通知抛 RuntimeError）。
       born / gone 以这一帧里的扫表次数计时：2 = 第 2 次扫表就看得到变化，2.5 = 第 2 次扫表之后才变。pid 换主人 = 两条同 pid 的进程接力。
     信号和通知只追加到「假数据文件名.actions」，不碰真进程：假 pid 完全可能撞上真的。
     """
@@ -321,28 +366,33 @@ class FakeSystem:
         self._frame = frame
         self._now = float(frame.get("now", 0))
         self._moment = 0.5
-        self._specs = {(spec["pid"], spec["started"]): spec for spec in frame["processes"]}
+        self._specs = {(spec["pid"], 0 if spec.get("link_only") else spec["started"]): spec for spec in frame["processes"]}
 
     def _record_action(self, **action) -> None:
         with open(self._actions_path, "a", encoding="utf-8") as actions:
             actions.write(json.dumps(action, ensure_ascii=False) + "\n")
 
     def _present(self) -> List[Process]:
-        return [Process(pid, spec["ppid"], started, spec["exe"])
-                for (pid, started), spec in self._specs.items()
-                if (pid, started) not in self._dead and spec.get("born", 0) <= self._moment < spec.get("gone", sys.maxsize)]
+        alive = [(identity, spec) for identity, spec in self._specs.items()
+                 if identity not in self._dead and spec.get("born", 0) <= self._moment < spec.get("gone", sys.maxsize)]
+        changed = [(identity, dict(spec, **spec["becomes"][1]) if "becomes" in spec and self._moment >= spec["becomes"][0] else spec)
+                   for identity, spec in alive]
+        return [Process(pid, spec["ppid"], started, spec["exe"], spec.get("link_only", False)) for (pid, started), spec in changed]
 
     def process(self, pid: int) -> Optional[Process]:
-        return next((process for process in self._present() if process.pid == pid), None)
+        return next((process for process in self._present() if process.pid == pid and not process.link_only), None)
 
     def processes(self) -> Dict[int, Process]:
         self._moment += 0.5
+        if self._moment == self._frame.get("scan_fails"):
+            raise OSError("假数据：进程表读不到")
         found = {process.pid: process for process in self._present()}
         self._moment += 0.5
         return found
 
     def children(self, pid: int) -> List[Process]:
-        return [process for process in self._present() if process.ppid == pid]
+        return [process for process in self._present()
+                if not process.link_only and (process.ppid == pid or self._specs[process.identity].get("listed_under") == pid)]
 
     def footprint(self, process: Process) -> int:
         spec = self._specs[process.identity]
@@ -365,6 +415,8 @@ class FakeSystem:
             self._dead.add(target.identity)
 
     def notify(self, title: str, message: str) -> None:
+        if self._frame.get("notify_fails"):
+            raise RuntimeError("假数据：通知线程起不来")
         self._record_action(notify=title, message=message)
 
     def watch_forks(self, _pids: Iterable[int]) -> None:
@@ -384,7 +436,9 @@ class FakeSystem:
 
 def open_system():
     fake = os.environ.get(FAKE_ENV)
-    return FakeSystem(Path(fake)) if fake else LiveSystem()
+    if fake == "":
+        raise StartError(f"{FAKE_ENV} 设成了空串")
+    return LiveSystem() if fake is None else FakeSystem(Path(fake))
 
 
 def nearest_claude(pid: int) -> Optional[Process]:
@@ -414,10 +468,19 @@ def short_command(command: str) -> str:
 
 
 def _parent_chain(table: Dict[int, Process], process: Process) -> Iterator[Process]:
+    seen = {process.pid}        # 表里可能成环：pid 0 的父进程是它自己，扫描途中 pid 复用也会拼出环
     parent = table.get(process.ppid)
-    while parent:
+    while parent and parent.pid not in seen:
+        seen.add(parent.pid)
         yield parent
         parent = table.get(parent.ppid)
+
+
+def _by_parent(table: Dict[int, Process]) -> Dict[int, List[Process]]:
+    children = defaultdict(list)
+    for process in table.values():
+        children[process.ppid].append(process)
+    return children
 
 
 class Watchdog:
@@ -438,10 +501,12 @@ class Watchdog:
     def observe(self) -> None:
         """扫一遍进程表，更新血缘和可杀集合。"""
         table = self.system.processes()
-        claudes = {pid: process for pid, process in table.items() if is_claude(process)}
+        claude_like = [process for process in table.values() if is_claude(process)]
+        claudes = {process.pid: process for process in claude_like if not process.link_only}
         owners = self._trace_owners(table, claudes)
-        protected = set(claudes)
-        for claude in claudes.values():
+        protected = {os.getpid()}       # 从会话里手工跑时，看门狗自己也是 claude 的后代
+        for claude in claude_like:      # 别的用户名下的 claude 一样要护住它的祖先
+            protected.add(claude.pid)
             protected.update(ancestor.pid for ancestor in _parent_chain(table, claude))
 
         self.table, self.claudes = table, claudes
@@ -455,20 +520,24 @@ class Watchdog:
         children = defaultdict(list)
         owners: Dict[int, Identity] = {}
         for process in table.values():
-            children[process.ppid].append(process.pid)
-            if process.ppid in claudes:
-                owner = self._scoped(claudes[process.ppid])
-            elif process.ppid not in table:     # 父进程是 launchd（或别的用户的进程，如 sudo）
+            if process.link_only:
+                continue
+            parent = table.get(process.ppid)
+            # 当孤儿看的三种：父进程不在表里；是别的用户的进程（launchd、sudo）；启动得比自己还晚（父 pid 被复用了）
+            if parent is None or parent.link_only or process.started < parent.started:
                 owner = self._owners.get(process.identity)
             else:
-                continue
+                children[parent.pid].append(process.pid)
+                if parent.pid not in claudes:
+                    continue
+                owner = self._scoped(claudes[parent.pid])
             if owner:
                 owners[process.pid] = owner
         pending = list(owners)
         while pending:
             pid = pending.pop()
-            if pid in claudes:
-                continue                        # 它的孩子归它自己，上面已经记过
+            if pid in claudes or is_protected_app(table[pid]):
+                continue        # claude 的孩子归它自己，上面已经记过；应用里开出来的东西不算会话的
             for child in children[pid]:
                 owners[child] = owners[pid]
                 pending.append(child)
@@ -484,9 +553,16 @@ class Watchdog:
             parent = self.system.process(pending.pop())
             if parent is None:
                 continue
-            owner = self._scoped(parent) if is_claude(parent) else self._owners.get(parent.identity)
+            if is_claude(parent):
+                owner = self._scoped(parent)
+            elif is_protected_app(parent):
+                owner = None
+            else:
+                owner = self._owners.get(parent.identity)
             children = self.system.children(parent.pid) if owner else []
-            fresh = [child for child in children if child.identity not in self._owners]
+            # 列名单和读详情之间 pid 可能换了主人：读回来的父进程和启动时间都要对得上
+            fresh = [child for child in children
+                     if child.ppid == parent.pid and child.started >= parent.started and child.identity not in self._owners]
             self._owners.update((child.identity, owner) for child in fresh)
             fresh_pids = [child.pid for child in fresh]
             self.system.watch_forks(fresh_pids)
@@ -546,7 +622,7 @@ class Watchdog:
         claude_pid, claude_started = target.claude
         ancestors = []
         for ancestor in _parent_chain(self.table, process):
-            if ancestor.pid == claude_pid:
+            if ancestor.pid == claude_pid or ancestor.link_only:
                 break
             ancestors.append({"pid": ancestor.pid, "command": short_command(self.system.command(ancestor))})
         return {"time": now_iso(), "rule": rule, "dry_run": self.config.dry_run, "pid": process.pid,
@@ -558,14 +634,18 @@ class Watchdog:
         self.observe()      # 读占用花了时间，机器颠簸时更久：下手前重扫，目标可能已退出、换了主人，或刚拉起一个 claude
         kills, strikes = [], []
         for target in targets:
-            if not self._is_same(target.process):
+            current = self._current(target.process)
+            if current is None:
                 continue
             kill = self._describe_kill(rule, target, pressure, free_pct)
-            family = self._family(target.process)
-            if any(is_claude(member) for member in family):
+            if is_claude(current) or is_exempt(current):       # 原地 exec：pid 和启动时间都没变
+                kill["aborted"] = "目标自己已经变成 claude 或受保护的程序，放弃"
+            elif self._is_behind_app(current):
+                kill["aborted"] = "目标的上层变成了受保护应用，放弃"
+            elif any(is_claude(member) for member in self._family(target.process)):
                 kill["aborted"] = "后代里有 claude，整个放弃"
             else:
-                strikes.append((kill, [member for member in family if not is_exempt(member)]))
+                strikes.append((kill, self._victims(target.process)))
             kills.append(kill)
         self._append_kills(kills)       # 先落记录再发信号
         if strikes:
@@ -573,16 +653,24 @@ class Watchdog:
             self._struck.update(victim.identity for _, victims in strikes for victim in victims)
             self._last_strike_at = self.system.clock()
             if not self.config.dry_run:
-                self._terminate(strikes)
+                is_finished = False
+                try:
+                    self._terminate(strikes)
+                    is_finished = True
+                finally:
+                    if not is_finished:     # 中途出错可能只发过 SIGTERM：放回候选，下一轮重新判
+                        self._struck.difference_update(victim.identity for _, victims in strikes for victim in victims)
         return kills
 
-    def _is_same(self, process: Process) -> bool:
+    def _current(self, process: Process) -> Optional[Process]:
+        """现在占着这个 pid 的还是它，就给出刚读到的样子（可执行文件可能已经 exec 换掉了）。"""
         current = self.system.process(process.pid)
-        return current is not None and current.identity == process.identity
+        return current if current is not None and current.identity == process.identity else None
 
     def _signal(self, process: Process, signum: int) -> None:
-        if self._is_same(process):
-            self.system.send_signal(process.pid, signum)
+        current = self._current(process)
+        if current and not is_claude(current) and not is_exempt(current):
+            self.system.send_signal(current.pid, signum)
 
     def _terminate(self, strikes: List[Tuple[dict, List[Process]]]) -> None:
         everyone = {victim.identity: victim for _, victims in strikes for victim in victims}    # 去重：一个目标可能是另一个的后代
@@ -597,8 +685,8 @@ class Watchdog:
                 self._append_kills([kill])
                 self._struck.difference_update(victim.identity for victim in victims)   # 等那个 claude 走了还能再处理它
                 continue
-            for member in remaining:
-                if not is_exempt(member):
+            for member in (member for victim in victims for member in self._victims(victim)):
+                if not self._is_behind_app(member):
                     self._signal(member, signal.SIGKILL)
             self._announce(kill)
 
@@ -618,18 +706,47 @@ class Watchdog:
             log.exception("击杀记录写不进去，照杀：%s", lines)
 
     def _family(self, root: Process) -> List[Process]:
-        """root 和它在最近一次扫描里的全部后代，不管可不可杀；root 的 pid 已换主人就是空的，免得把新主人的孩子算进来。"""
-        children = defaultdict(list)
-        for process in self.table.values():
-            children[process.ppid].append(process)
+        """root 和它在最近一次扫描里的全部后代，什么都不跳过：只用来看里面有没有 claude，多认一个只会少杀。
+        root 的 pid 已换主人就是空的。"""
+        children = _by_parent(self.table)
         family = [process for process in self.table.values() if process.identity == root.identity]
+        seen = {root.pid}
         for member in family:       # 边走边长
-            family.extend(children[member.pid])
+            fresh = [child for child in children[member.pid] if child.pid not in seen]
+            seen.update(child.pid for child in fresh)
+            family.extend(fresh)
         return family
+
+    def _victims(self, root: Process) -> List[Process]:
+        """该发信号的：从 root 往下走，受保护应用连同整棵子树不进，别的用户的进程只穿过。
+        root 的 pid 已换主人就是空的，免得把新主人的孩子算进来。"""
+        children = _by_parent(self.table)
+        walk = [(process, process.started) for process in self.table.values() if process.identity == root.identity]
+        seen, victims = {root.pid}, []
+        for member, started_floor in walk:      # 边走边长
+            if is_protected_app(member):
+                continue
+            if not is_exempt(member) and member.pid != os.getpid():
+                victims.append(member)
+            for child in children[member.pid]:
+                # 启动得比父进程早的不是它的孩子：扫描途中父 pid 被复用了
+                if child.pid not in seen and (child.link_only or child.started >= started_floor):
+                    seen.add(child.pid)
+                    walk.append((child, started_floor if child.link_only else child.started))
+        return victims
+
+    def _is_behind_app(self, process: Process) -> bool:
+        """它和所属的 claude 之间隔着一个受保护应用。"""
+        for ancestor in _parent_chain(self.table, process):
+            if is_claude(ancestor):
+                return False
+            if is_protected_app(ancestor):
+                return True
+        return False
 
     def _wait_for_exit(self, victims: List[Process]) -> None:
         deadline = self.system.clock() + GRACE_SEC
-        while self.system.clock() < deadline and any(self._is_same(victim) for victim in victims):
+        while self.system.clock() < deadline and any(self._current(victim) for victim in victims):
             self.system.pause(GRACE_POLL_SEC)
 
 
@@ -686,7 +803,7 @@ def cmd_run(_args) -> int:
 
 
 def cmd_once(args) -> int:
-    config = Config.from_env(dry_run=args.dry_run)
+    config = Config.from_env(dry_run=args.dry_run or not args.kill)
     watchdog = Watchdog(config, open_system(), state_dir())
     outcome = watchdog.run_round()
     report = {"dry_run": config.dry_run, "cap_gb": round(config.cap_bytes / GB, 3),
@@ -736,6 +853,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     subcommands = parser.add_subparsers(dest="cmd", required=True)
     subcommands.add_parser("run").set_defaults(func=cmd_run)
     once = subcommands.add_parser("once")
+    once.add_argument("--kill", action="store_true")
     once.add_argument("--dry-run", action="store_true")
     once.add_argument("--top", type=int, default=15)
     once.set_defaults(func=cmd_once)
