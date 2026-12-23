@@ -23,29 +23,45 @@
       Docker / 浏览器这类槽外的东西，无限期等会让部署门永远起不来）。
       不拿 swap 已用量当闸门：macOS 换出去的页很久不回收，压力过去后它还挂着，拿它当闸门会白等；只记录。
       不拿 load 当闸门：内存颠簸时等换页的进程也算进 load，load 高是结果不是原因。
+  放行口（admit）：不占槽，只管「什么时候可以起」。槽是独占的、会被长任务占几小时，内存吃紧时把每个脚本都赶进槽，全机会话就都排在
+    那个长任务后面；放行口只等内存缓下来，起了就不再管。
+    · 判据是同一个 memory_refusal；另外两次放行至少隔 HEAVY_ADMIT_SETTLE 秒，让上一个被放行的命令先把内存占用显出来——
+      否则内存缓下来的那一刻，所有等待者看到的都是同一份「正常」读数，会一拥而上。
+    · 等待者在 admit-queue/ 下各有一张票（机制同上，先来先放）。「判定 + 记下放行时刻」由 admit.lock 串行化，exec 之前释放；
+      它和票的 fd 都不可继承——被包命令一旦带着这把锁，放行口就退化成又一个独占槽。
+    · 等满 --wait-max：压力等级 4（危急）就不放行，走 --fail-exit；否则照常放行并在 stderr 喊出来，这时不必排到最前，但间隔照守。
+    · 等待上限故意短（默认 90 秒）：没到危急时要的只是错峰，别让多个 agent 在同一刻各起一个重脚本，不是等内存完全恢复。
+      调大它换不来更多保护（放行后涨不涨它看不见，真失控的进程由 mem_watchdog 处理），只会让内存一直偏紧时所有会话跟着停工；
+      而且要留在 Bash 工具默认的 2 分钟前台超时以内。改这个数要同步改 bash_pitfall_guard 规则 11 的提示。
 
 用法：
   heavy_slot.py run [--priority P] [--label L] [--wait-max S] [--fail-exit N] -- <命令…>
       排队拿槽，然后 exec 成该命令（pid 不变），环境里带 HEAVY_SLOT_HELD=<label>。
+  heavy_slot.py admit [--label L] [--wait-max S] [--fail-exit N] -- <命令…>
+      不占槽，等内存缓下来再 exec 成该命令；不带 HEAVY_SLOT_HELD（它没占槽，里面再调 run 仍要排队）。
   heavy_slot.py acquire --fd N --holder-pid PID [--priority P] [--label L] [--wait-max S] [--fail-exit N]
       给 bash 用：调用方先 `exec 7>>"$(heavy_slot.py lockfile)"`，本命令对继承来的 fd 7 加锁后退出。锁挂在打开文件描述上，
       调用方 shell 仍持有它，直到 shell 和继承了 fd 7 的子进程全部退出。调用方拿到后自己 export HEAVY_SLOT_HELD。
   heavy_slot.py lockfile   打印槽锁文件路径（顺手建目录）
-  heavy_slot.py status     谁在占槽、队列、此刻的内存 / swap / 磁盘读数
-  重入：环境里已有 HEAVY_SLOT_HELD（已经在某个槽里）→ run 直接 exec、acquire 直接成功，不再排队。
+  heavy_slot.py status     谁在占槽、队列、几个在等放行、上次放行时刻、此刻的内存 / swap / 磁盘读数
+  重入：环境里已有 HEAVY_SLOT_HELD（已经在某个槽里）→ run / admit 直接 exec、acquire 直接成功，不再排队。
 
-退出码：run 成功时就是被包命令的退出码；没拿到槽（排队超时 / 磁盘不足 / 旋钮不合法）→ --fail-exit（默认 75 = EX_TEMPFAIL）。
+退出码：run / admit 成功时就是被包命令的退出码；没拿到槽（排队超时 / 磁盘不足 / 旋钮不合法）、admit 等满仍危急
+  → --fail-exit（默认 75 = EX_TEMPFAIL）。
 
 旋钮（环境变量）：HEAVY_SLOT_DIR（默认 ~/.cache/heavy-slot）· HEAVY_QUEUE_TIMEOUT（--wait-max 的默认值，3600）·
   HEAVY_POLL（10）· HEAVY_REPORT（300，排队播报间隔）· HEAVY_MIN_FREE_PCT（20）· HEAVY_MEM_WAIT_MAX（1800）·
-  HEAVY_MIN_DISK_GB（20）· HEAVY_SLOT_FAKE_FILE（测试注入：一行「压力等级 空闲百分比 swap已用GB 磁盘剩余GB」，每次读数重读，
-  读不了的项当「读不到」，不回退真实读数）。
+  HEAVY_MIN_DISK_GB（20）· HEAVY_ADMIT_WAIT_MAX（admit 的 --wait-max 默认值，90）· HEAVY_ADMIT_SETTLE（15，两次放行的最小间隔）·
+  HEAVY_SLOT_FAKE_FILE（测试注入：一行「压力等级 空闲百分比 swap已用GB 磁盘剩余GB」，每次读数重读，读不了的项当「读不到」，
+  不回退真实读数；bash_pitfall_guard 规则 11 的粗筛也读它）。
 
 已知限制：
   · 持锁 fd 会被子进程继承：被包的任务拉起、又没收掉的常驻进程（dev server 等）会让槽一直占着。status 会列出还开着锁文件的进程。
   · 不做老化：一直有高优先级任务时，低优先级的会一直排着（夜间档本来就避开白天）。
-  · 只管走它的任务。手跑的 pytest -n / --cov 由 bash_pitfall_guard 规则 10 拦到这里；不过 Claude hook 的会话（Codex 等）
-    靠各仓脚本自己接槽（织锦 clean_check_all / check_all / coverage_snapshot）。
+  · 只管走它的任务。手跑的 pytest -n / --cov 由 bash_pitfall_guard 规则 10 拦到这里，内存吃紧时的其他脚本由规则 11 拦到 admit；
+    不过 Claude hook 的会话（Codex 等）靠各仓脚本自己接槽（织锦 clean_check_all / check_all / coverage_snapshot）。
+  · admit 放行之后就不管了：放行后过了 HEAVY_ADMIT_SETTLE 才涨起来的任务，下一个等待者看不见它；涨爆由 mem_watchdog 兜底。
+  · 等满的等待者也要守间隔，所以同时等满的 N 个里最后一个实际会等到 --wait-max + N × HEAVY_ADMIT_SETTLE。
 """
 from __future__ import annotations
 
@@ -67,6 +83,7 @@ PRIORITIES = {"deploy": 0, "gate": 1, "snapshot": 2, "adhoc": 3}
 HELD_ENV = "HEAVY_SLOT_HELD"
 FAKE_ENV = "HEAVY_SLOT_FAKE_FILE"
 PRESSURE_NORMAL = 1
+PRESSURE_CRITICAL = 4
 DEFAULT_FAIL_EXIT = 75
 PROBE_TIMEOUT_SEC = 5
 
@@ -86,7 +103,8 @@ def knob(name: str, default: float) -> float:
 
 def slot_dir() -> Path:
     path = Path(os.environ.get("HEAVY_SLOT_DIR") or Path.home() / ".cache" / "heavy-slot")
-    (path / "queue").mkdir(parents=True, exist_ok=True)
+    for queue in ("queue", "admit-queue"):
+        (path / queue).mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -152,12 +170,16 @@ def read_readings() -> Readings:
                     parse_swapusage(_sysctl("vm.swapusage") or ""), disk)
 
 
-def memory_refusal(readings: Readings, min_free_pct: float) -> Optional[str]:
+def min_free_pct() -> float:
+    return knob("HEAVY_MIN_FREE_PCT", 20)
+
+
+def memory_refusal(readings: Readings, min_free: float) -> Optional[str]:
     """None = 内存允许放行；否则是不放行的原因。读不到的项不拦（fail-open，同 gate_load.py）。"""
     if readings.pressure is not None and readings.pressure != PRESSURE_NORMAL:
         return f"内存压力等级 {readings.pressure}（1 正常 / 2 警告 / 4 危急）"
-    if readings.free_pct is not None and readings.free_pct < min_free_pct:
-        return f"空闲内存 {readings.free_pct:.0f}% 低于 {min_free_pct:.0f}%"
+    if readings.free_pct is not None and readings.free_pct < min_free:
+        return f"空闲内存 {readings.free_pct:.0f}% 低于 {min_free:.0f}%"
     return None
 
 
@@ -246,7 +268,7 @@ def wait_for_slot(slot_fd: int, *, priority: str, label: str, holder_pid: int, w
     directory = slot_dir()
     poll = knob("HEAVY_POLL", 10) or 0.1
     report_every = knob("HEAVY_REPORT", 300)
-    min_free = knob("HEAVY_MIN_FREE_PCT", 20)
+    min_free = min_free_pct()
     mem_wait_max = knob("HEAVY_MEM_WAIT_MAX", 1800)
     min_disk = knob("HEAVY_MIN_DISK_GB", 20)
 
@@ -299,23 +321,96 @@ def wait_for_slot(slot_fd: int, *, priority: str, label: str, holder_pid: int, w
     return record
 
 
+# ───────────────────────── 放行口 ─────────────────────────
+
+def seconds_until_settled(last_admission: dict, settle: float) -> float:
+    """离上一次放行还差几秒才满间隔。没有记录、或记录在未来（时钟被往回拨过）都算已满，不能因此一直等。"""
+    since = time.time() - last_admission.get("admitted_epoch", 0)
+    return settle - since if 0 <= since < settle else 0.0
+
+
+def wait_for_admission(*, label: str, wait_max: float, command: list[str]) -> None:
+    """等到可以起为止（返回时已记下放行时刻，不留任何锁）；等满仍危急抛 SlotError。"""
+    directory = slot_dir()
+    record_path = directory / "admit.json"
+    poll = knob("HEAVY_POLL", 10) or 0.1
+    report_every = knob("HEAVY_REPORT", 300)
+    settle = knob("HEAVY_ADMIT_SETTLE", 15)
+    min_free = min_free_pct()
+
+    lock_fd = os.open(directory / "admit.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    ticket = Ticket(directory / "admit-queue", "adhoc", label, os.getpid(), command)
+    start = time.monotonic()
+    last_report = None
+    try:
+        while True:
+            now = time.monotonic()
+            waited = now - start
+            has_expired = waited >= wait_max
+            ahead = live_tickets(directory / "admit-queue", ticket.path).index(ticket.path)
+            wait_on = f"前面还有 {ahead} 个在等放行"
+            settle_left = 0.0
+            if (ahead == 0 or has_expired) and try_lock(lock_fd):
+                readings = read_readings()
+                reason = memory_refusal(readings, min_free)
+                if has_expired and readings.pressure == PRESSURE_CRITICAL:
+                    raise SlotError(f"等了 {waited:.0f}s（上限 {wait_max:.0f}s），{reason}，不放行（{readings.describe()}）。"
+                                    "现在起只会把整机压垮：过会儿再试，或挪到云端跑")
+                settle_left = seconds_until_settled(read_json(record_path), settle)
+                if settle_left == 0 and (reason is None or has_expired):
+                    record_path.write_text(json.dumps({"pid": os.getpid(), "label": label, "admitted": now_iso(),
+                                                       "admitted_epoch": time.time()}, ensure_ascii=False), encoding="utf-8")
+                    break
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                wait_on = reason or f"刚放行过一个，还差 {settle_left:.0f}s 满 {settle:.0f}s 间隔"
+            if last_report is None or now - last_report >= report_every:
+                print(f"heavy-slot: [{label}] 等放行 {waited:.0f}s，{wait_on}", file=sys.stderr)
+                last_report = now
+            time.sleep(min(pause for pause in (poll, settle_left, wait_max - waited) if pause > 0))
+    finally:
+        ticket.close()
+        os.close(lock_fd)
+
+    if reason is not None:
+        print(f"heavy-slot: ⚠ {reason}，已等满 {wait_max:.0f}s，照常放行（{readings.describe()}）", file=sys.stderr)
+    elif waited >= 1:
+        print(f"heavy-slot: [{label}] 放行，等了 {waited:.0f}s（{readings.describe()}）", file=sys.stderr)
+
+
 # ───────────────────────── 子命令 ─────────────────────────
 
-def cmd_run(args) -> int:
+def wrapped_command(args) -> list[str]:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
-        raise SlotError("run 后面要跟 -- <命令…>")
+        raise SlotError(f"{args.cmd} 后面要跟 -- <命令…>")
+    return command
+
+
+def exec_command(command: list[str]) -> int:
+    """成功不返回：本进程变成被包命令。"""
+    try:
+        os.execvp(command[0], command)
+    except OSError as err:
+        print(f"heavy-slot: 起不来 {command[0]}：{err}", file=sys.stderr)
+        return 127
+
+
+def cmd_run(args) -> int:
+    command = wrapped_command(args)
     if not os.environ.get(HELD_ENV):
         fd = os.open(lockfile_path(), os.O_RDWR | os.O_CREAT, 0o644)
         wait_for_slot(fd, priority=args.priority, label=args.label or Path(command[0]).name,
                       holder_pid=os.getpid(), wait_max=args.wait_max, command=command)
         os.set_inheritable(fd, True)
         os.environ[HELD_ENV] = args.label or Path(command[0]).name
-    try:
-        os.execvp(command[0], command)
-    except OSError as err:
-        print(f"heavy-slot: 起不来 {command[0]}：{err}", file=sys.stderr)
-        return 127
+    return exec_command(command)
+
+
+def cmd_admit(args) -> int:
+    command = wrapped_command(args)
+    if not os.environ.get(HELD_ENV):
+        wait_for_admission(label=args.label or Path(command[0]).name, wait_max=args.wait_max, command=command)
+    return exec_command(command)
 
 
 def cmd_acquire(args) -> int:
@@ -365,6 +460,11 @@ def cmd_status(_args) -> int:
     for index, ticket in enumerate(tickets, 1):
         print(f"  排队 {index}：{ticket.get('label', '?')} [{ticket.get('priority', '?')}] pid {ticket.get('pid', '?')}，"
               f"{ticket.get('enqueued', '?')} 入队")
+    waiting = [read_json(path) for path in live_tickets(directory / "admit-queue", None)]
+    names = "、".join(f"{t.get('label', '?')} pid {t.get('pid', '?')}" for t in waiting)
+    last_admission = read_json(directory / "admit.json")
+    last_seen = f"{last_admission['admitted']}（{last_admission['label']}）" if last_admission else "没有记录"
+    print(f"等放行（admit）：{len(waiting)} 个{'（' + names + '）' if names else ''}；上次放行：{last_seen}")
     print(read_readings().describe())
     return 0
 
@@ -377,13 +477,14 @@ def cmd_lockfile(_args) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="全机重任务槽（说明见文件头）")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "acquire"):
+    for name in ("run", "admit", "acquire"):
         p = sub.add_parser(name)
-        p.add_argument("--priority", choices=sorted(PRIORITIES, key=PRIORITIES.get), default="adhoc")
+        if name != "admit":
+            p.add_argument("--priority", choices=sorted(PRIORITIES, key=PRIORITIES.get), default="adhoc")
         p.add_argument("--label", default="")
         p.add_argument("--wait-max", type=float, default=None)
         p.add_argument("--fail-exit", type=int, default=DEFAULT_FAIL_EXIT)
-        if name == "run":
+        if name in ("run", "admit"):
             p.add_argument("command", nargs=argparse.REMAINDER)
         else:
             p.add_argument("--fd", type=int, required=True)
@@ -394,8 +495,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     fail_exit = getattr(args, "fail_exit", DEFAULT_FAIL_EXIT)
     try:
         if getattr(args, "wait_max", 0) is None:
-            args.wait_max = knob("HEAVY_QUEUE_TIMEOUT", 3600)
-        return {"run": cmd_run, "acquire": cmd_acquire, "status": cmd_status, "lockfile": cmd_lockfile}[args.cmd](args)
+            args.wait_max = (knob("HEAVY_ADMIT_WAIT_MAX", 90) if args.cmd == "admit"
+                             else knob("HEAVY_QUEUE_TIMEOUT", 3600))
+        return {"run": cmd_run, "admit": cmd_admit, "acquire": cmd_acquire, "status": cmd_status,
+                "lockfile": cmd_lockfile}[args.cmd](args)
     except SlotError as err:
         print(f"heavy-slot: {err}", file=sys.stderr)
         return fail_exit

@@ -4,16 +4,27 @@
 # 跑法：bash scripts/hooks/tests/test_heavy_slot.sh
 # 变异验证：SLOT=<改坏的副本> bash 本脚本 → 对应用例必须转红。已验的变异：
 #   出队顺序改成按入队时间（不看优先级）→「部署门插队」红；live_tickets 不删死票 →「死票」红；
-#   memory_refusal 恒返回 None →「内存压力」「空闲内存」各条红；run 不 set_inheritable（exec 时锁 fd 被关掉）→「A 占槽时 B 超时」红。
+#   memory_refusal 恒返回 None →「内存压力」「空闲内存」各条红；run 不 set_inheritable（exec 时锁 fd 被关掉）→「A 占槽时 B 超时」红；
+#   admit 的锁 fd 改成可继承且 exec 前不关 →「第一个还在跑时后来的就能放行」红；seconds_until_settled 恒返回 0 → 各条「隔开」红；
+#   去掉 ahead == 0 →「先来的先放行」红；去掉危急分支 →「危急级等满不放行」红；去掉 has_expired 的插队 →「等满的不必排到最前」红；
+#   cmd_admit 不看 HEAVY_SLOT_HELD →「已在槽内」红；admit 的默认等待上限 / 默认间隔改成别的数 →「默认值」两条红。
 # 全部读数走 HEAVY_SLOT_FAKE_FILE，不看本机真实内存；槽目录在临时目录，不碰 ~/.cache/heavy-slot。
+#
+# 时序纪律（机器忙的时候起一个 python 就可能要好几秒，靠 sleep 余量成立的断言会偶发假红）：
+#   · 占着不放的一方一律用 hold.sh，由测试在断言做完之后 release，不许写成「它 sleep N 秒，断言赶在 N 秒内做完」；
+#   · 「它已经排上队 / 已经判过一次」靠等票文件、等 stderr 里的那句话，不靠 sleep 猜；
+#   · 真实时间只断言下界。LIMIT 是坏了才会等满的上限，不是正常路径的预算。
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SLOT=${SLOT:-$HERE/../../heavy_slot.py}
+LIMIT=60
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export HEAVY_SLOT_DIR="$T/slot" HEAVY_POLL=0.1 HEAVY_REPORT=1000 HEAVY_SLOT_FAKE_FILE="$T/fake"
-unset HEAVY_SLOT_HELD HEAVY_MEM_WAIT_MAX HEAVY_MIN_FREE_PCT HEAVY_MIN_DISK_GB HEAVY_QUEUE_TIMEOUT
+# 两个等待上限收紧到 LIMIT：实现被改坏、该放行却不放行时，单条最多卡 LIMIT 秒就转红，不会一条卡满默认的一小时
+export HEAVY_QUEUE_TIMEOUT=$LIMIT HEAVY_ADMIT_WAIT_MAX=$LIMIT
+unset HEAVY_SLOT_HELD HEAVY_MEM_WAIT_MAX HEAVY_MIN_FREE_PCT HEAVY_MIN_DISK_GB
 pass=0
 fail=0
 
@@ -21,13 +32,35 @@ expect() {  # expect <标签> <条件命令…>
   local label="$1"; shift
   if "$@"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $label"; fi
 }
-normal() { echo "1 50 2 100" > "$T/fake"; }
-wait_file() {  # wait_file <路径>：最多等 5s
+replace_file() { cat > "$1.new" && mv "$1.new" "$1"; }   # 等待者一直在轮询：直接 > 覆写会让它读到空文件，当成「读不到」放行
+readings() { echo "$1" | replace_file "$T/fake"; }        # 压力等级 空闲% swap已用GB 磁盘剩余GB
+normal() { readings "1 50 2 100"; }
+wait_until() {  # wait_until <条件命令…>：最多等 LIMIT 秒
   local i
-  for i in $(seq 50); do [ -e "$1" ] && return 0; sleep 0.1; done
+  for i in $(seq $((LIMIT * 10))); do "$@" && return 0; sleep 0.1; done
   return 1
 }
+wait_file() { wait_until [ -e "$1" ]; }
+has_text() { grep -Eq "$2" "$1" 2>/dev/null; }
+wait_text() { wait_until has_text "$1" "$2"; }            # wait_text <文件> <正则>
+is_queued() { grep -qs "\"label\": \"$2\"" "$HEAVY_SLOT_DIR/$1"/*.json; }
+wait_queued() { wait_until is_queued "$1" "$2"; }         # wait_queued <queue|admit-queue> <label>：票改名落位时已持锁，看到即已排上
 slot() { python3 "$SLOT" "$@"; }
+start() {  # start <名> <heavy_slot 参数…>：后台起，stderr 进 <名>.err，结束后退出码进 <名>.rc
+  local name="$1"; shift
+  { slot "$@" 2> "$T/$name.err"; echo $? | replace_file "$T/$name.rc"; } &
+}
+is_running() { [ ! -e "$T/$1.rc" ]; }
+ends_with() { wait_file "$T/$1.rc" && [ "$(cat "$T/$1.rc")" = "$2" ]; }   # ends_with <名> <退出码>
+# 被包命令的替身：报到后一直占着，直到 release <名>。临时目录没了、或过了约 10 分钟也会自己退，不留孤儿
+cat > "$T/hold.sh" <<'SH'
+touch "$1.started"
+for _ in $(seq 6000); do
+  [ -e "$1.release" ] || [ ! -d "${0%/*}" ] && exit 0
+  sleep 0.1
+done
+SH
+release() { touch "$T/$1.release"; }
 
 # ── 1. run：exec 成目标命令，透传退出码，带 HEAVY_SLOT_HELD ──
 normal
@@ -36,50 +69,49 @@ expect "run 透传退出码（rc=${rc}）" [ "$rc" = 3 ]
 expect "run 设 HEAVY_SLOT_HELD（out=${out}）" [ "$out" = "held=t1" ]
 
 # ── 2. 互斥：A 占着时 B 排队超时；A 结束后 B 拿到 ──
-slot run --label A -- sh -c "touch '$T/a'; sleep 2" 2>/dev/null &
-a_pid=$!
-wait_file "$T/a"
+start A run --label A -- sh "$T/hold.sh" "$T/A"
+wait_file "$T/A.started"
 err=$(slot run --label B --wait-max 0.5 -- true 2>&1); rc=$?
 expect "A 占槽时 B 超时退 75（rc=${rc}）" [ "$rc" = 75 ]
-expect "超时信息点名占槽者（${err}）" grep -q "A" <<< "$err"
+expect "超时信息点名占槽者（${err}）" grep -q "占槽：A" <<< "$err"
 out=$(HEAVY_SLOT_HELD=outer slot run --wait-max 0.5 -- sh -c 'echo reentrant' 2>/dev/null); rc=$?
-expect "已在槽内（HEAVY_SLOT_HELD）的重入不排队（rc=$rc out=${out}）" [ "$rc" = 0 ] && [ "$out" = reentrant ]
+expect "已在槽内（HEAVY_SLOT_HELD）的重入不排队（rc=$rc out=${out}）" [ "$rc:$out" = "0:reentrant" ]
 status=$(slot status 2>&1)
 expect "status 显示占槽者（${status}）" grep -q "占槽：A" <<< "$status"
 err=$(slot run --label B --wait-max 0.5 --fail-exit 2 -- true 2>&1); rc=$?
 expect "--fail-exit 生效（rc=${rc}）" [ "$rc" = 2 ]
-wait "$a_pid"
-slot run --label B --wait-max 3 -- true 2>/dev/null; rc=$?
+release A
+expect "A 正常结束" ends_with A 0
+slot run --label B -- true 2>/dev/null; rc=$?
 expect "A 结束后 B 拿到槽（rc=${rc}）" [ "$rc" = 0 ]
 status=$(slot status 2>&1)
 expect "空闲时 status 说槽空闲（${status}）" grep -q "槽空闲" <<< "$status"
 
 # ── 3. acquire 给 bash 用：shell 退出后，继承了 fd 的后台子进程仍占着槽 ──
-rm -f "$T/c"
 bash -c 'exec 7>>"$(python3 "$1" lockfile)"
 python3 "$1" acquire --fd 7 --holder-pid $$ --label shell 2>/dev/null || exit 9
-(touch "$2/c"; sleep 2) &
+sh "$2/hold.sh" "$2/child" &
 exit 0' _ "$SLOT" "$T"; rc=$?
 expect "acquire 成功（rc=${rc}）" [ "$rc" = 0 ]
-wait_file "$T/c"
+wait_file "$T/child.started"
 slot run --label B --wait-max 0.5 -- true 2>/dev/null; rc=$?
 expect "协调 shell 已退出、子进程还在跑时槽仍占着（rc=${rc}）" [ "$rc" = 75 ]
-slot run --label B --wait-max 5 -- true 2>/dev/null; rc=$?
+release child
+slot run --label B -- true 2>/dev/null; rc=$?
 expect "子进程退出后槽自动释放（rc=${rc}）" [ "$rc" = 0 ]
 bash -c 'python3 "$1" acquire --fd 7 --holder-pid $$ 2>/dev/null' _ "$SLOT"; rc=$?
 expect "acquire 的 fd 没打开就拒绝（rc=${rc}）" [ "$rc" = 75 ]
 
 # ── 4. 优先级：先入队的 adhoc 让后入队的 deploy 先出队 ──
 : > "$T/order"
-slot run --label A -- sh -c "touch '$T/a2'; sleep 1.5" 2>/dev/null &
-a_pid=$!
-wait_file "$T/a2"
-slot run --priority adhoc --label C -- sh -c "echo C >> '$T/order'; sleep 0.3" 2>/dev/null &
-c_pid=$!
-sleep 0.4
-slot run --priority deploy --label D -- sh -c "echo D >> '$T/order'; sleep 0.3" 2>/dev/null &
-d_pid=$!
-wait "$a_pid" "$c_pid" "$d_pid"
+start A2 run --label A2 -- sh "$T/hold.sh" "$T/A2"
+wait_file "$T/A2.started"
+start C run --priority adhoc --label C -- sh -c "echo C >> '$T/order'"
+wait_queued queue C
+start D run --priority deploy --label D -- sh -c "echo D >> '$T/order'"
+wait_queued queue D
+release A2
+wait
 order=$(tr '\n' ' ' < "$T/order")
 expect "部署门插队到 adhoc 前面（顺序：${order}）" [ "$order" = "D C " ]
 
@@ -91,15 +123,15 @@ expect "死票不挡路（rc=${rc}）" [ "$rc" = 0 ]
 expect "死票被清掉" [ ! -e "$dead" ]
 
 # ── 6. 内存判据 ──
-echo "2 50 2 100" > "$T/fake"
+readings "2 50 2 100"
 err=$(HEAVY_MEM_WAIT_MAX=0.3 slot run --wait-max 5 -- true 2>&1); rc=$?
 expect "内存压力：等满上限照常放行（rc=${rc}）" [ "$rc" = 0 ]
 expect "内存压力：放行时喊出来（${err}）" grep -q "照常放行" <<< "$err"
-err=$(HEAVY_MEM_WAIT_MAX=100 slot run --wait-max 0.5 -- true 2>&1); rc=$?
+err=$(HEAVY_MEM_WAIT_MAX=3600 slot run --wait-max 0.5 -- true 2>&1); rc=$?
 expect "内存压力：没等满就排队超时（rc=${rc}）" [ "$rc" = 75 ]
 expect "内存压力：超时原因是内存（${err}）" grep -q "内存压力等级 2" <<< "$err"
-echo "1 10 2 100" > "$T/fake"
-err=$(HEAVY_MEM_WAIT_MAX=100 slot run --wait-max 0.5 -- true 2>&1); rc=$?
+readings "1 10 2 100"
+err=$(HEAVY_MEM_WAIT_MAX=3600 slot run --wait-max 0.5 -- true 2>&1); rc=$?
 expect "空闲内存不足时不放行（rc=${rc}）" [ "$rc" = 75 ]
 expect "原因是空闲内存（${err}）" grep -q "空闲内存 10%" <<< "$err"
 rm -f "$T/fake"
@@ -107,7 +139,7 @@ slot run --wait-max 2 -- true 2>/dev/null; rc=$?
 expect "读数读不到时放行（fail-open，rc=${rc}）" [ "$rc" = 0 ]
 
 # ── 7. 磁盘不足直接拒绝，不排队 ──
-echo "1 50 2 5" > "$T/fake"
+readings "1 50 2 5"
 err=$(slot run --wait-max 30 -- true 2>&1); rc=$?
 expect "磁盘不足退 75（rc=${rc}）" [ "$rc" = 75 ]
 expect "原因是磁盘（${err}）" grep -q "磁盘只剩 5G" <<< "$err"
@@ -117,6 +149,138 @@ normal
 err=$(HEAVY_POLL=abc slot run -- true 2>&1); rc=$?
 expect "旋钮不合法退 75（rc=${rc}）" [ "$rc" = 75 ]
 expect "点名旋钮（${err}）" grep -q "HEAVY_POLL" <<< "$err"
+
+# ── 9. admit：不占槽的放行口 ──
+# 默认把间隔关掉。测「隔开」时把间隔设成 3600（FOREVER），靠改写 admit.json 里的上次放行时刻让它满，不等真实时间。
+export HEAVY_ADMIT_SETTLE=0
+FOREVER=3600
+RECORD="$HEAVY_SLOT_DIR/admit.json"
+stamp_record() { echo "{\"label\":\"stamped\",\"admitted\":\"-\",\"admitted_epoch\":$1}" | replace_file "$RECORD"; }
+epoch_of_record() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["admitted_epoch"])' "$RECORD"; }
+is_gap_at_least() { python3 -c 'import sys; a, b, low = map(float, sys.argv[1:]); sys.exit(b - a < low)' "$@"; }
+
+normal
+out=$(printf 'from-stdin' | slot admit --label q -- sh -c 'echo "held=${HEAVY_SLOT_HELD:-none} $(cat)"; exit 3' 2>"$T/err"); rc=$?
+expect "admit 透传退出码（rc=${rc}）" [ "$rc" = 3 ]
+expect "admit 透传 stdin，且不冒充占了槽（out=${out}）" [ "$out" = "held=none from-stdin" ]
+expect "内存正常时 admit 不往 stderr 说话（$(cat "$T/err")）" [ ! -s "$T/err" ]
+err=$(slot admit -- /no/such/bin 2>&1); rc=$?
+expect "admit 起不来的命令退 127（rc=${rc}）" [ "$rc" = 127 ]
+err=$(slot admit --label q 2>&1); rc=$?
+expect "admit 没给命令就报错（${err}）" grep -q "admit 后面要跟" <<< "$err"
+
+start A3 run --label A3 -- sh "$T/hold.sh" "$T/A3"
+wait_file "$T/A3.started"
+start beside admit --label beside -- true
+expect "槽被长任务占着时 admit 照样放行" ends_with beside 0
+expect "此时长任务确实还占着槽" is_running A3
+release A3
+wait
+
+readings "2 50 2 100"
+start waiter admit --label waiter --wait-max $FOREVER -- touch "$T/admitted"
+wait_text "$T/waiter.err" "等放行 .*内存压力等级 2"   # 至少已经判过一次、被内存挡下
+status=$(slot status 2>&1)
+expect "status 列出等放行的进程（${status}）" grep -Eq "等放行（admit）：1 个（waiter pid [0-9]+）" <<< "$status"
+sleep 1.2   # 真的要等：放行时报「等了多久」以等满 1 秒为界
+expect "内存吃紧时 admit 不起命令" [ ! -e "$T/admitted" ]
+normal
+expect "内存缓下来后放行" ends_with waiter 0
+expect "被放行的命令真的跑了" [ -e "$T/admitted" ]
+expect "等过才放行的会说等了多久（$(cat "$T/waiter.err")）" has_text "$T/waiter.err" "放行，等了"
+status=$(slot status 2>&1)
+expect "status 显示没人在等、上次放行是谁（${status}）" grep -Eq "等放行（admit）：0 个；上次放行：[0-9-]+T.*（waiter）" <<< "$status"
+
+# 两个等待者：内存缓下来的那一刻只放先来的，后来的要等间隔满；间隔一满，第一个还在跑也照样放。
+# first 的轮询调慢到 3 秒：不排队的实现会让轮询快的 second 抢先
+readings "2 50 2 100"
+stamp_record 0
+HEAVY_POLL=3 HEAVY_ADMIT_SETTLE=$FOREVER start first admit --label first --wait-max $FOREVER -- sh "$T/hold.sh" "$T/first"
+wait_text "$T/first.err" "内存压力等级 2"
+HEAVY_REPORT=0 HEAVY_ADMIT_SETTLE=$FOREVER start second admit --label second --wait-max $FOREVER -- sh "$T/hold.sh" "$T/second"
+wait_queued admit-queue second
+normal
+expect "两个等待者里先来的先放行" wait_file "$T/first.started"
+expect "后来的看到刚放行过一个，隔开不放" wait_text "$T/second.err" "刚放行过一个"
+expect "先来的放行时后来的还没放行" [ ! -e "$T/second.started" ]
+stamp_record 0
+expect "间隔满了，第一个还在跑时后来的就能放行（放行口不独占，锁没被继承）" wait_file "$T/second.started"
+release first; release second
+wait
+
+readings "2 50 2 100"
+err=$(slot admit --wait-max 0.4 -- sh -c 'exit 4' 2>&1); rc=$?
+expect "警告级等满照常放行（rc=${rc}）" [ "$rc" = 4 ]
+expect "等满放行会喊出来（${err}）" grep -q "已等满 0s，照常放行" <<< "$err"
+err=$(HEAVY_ADMIT_WAIT_MAX=0.4 slot admit -- sh -c 'exit 4' 2>&1); rc=$?
+expect "默认等待上限取 HEAVY_ADMIT_WAIT_MAX（rc=${rc}）" [ "$rc:$(grep -c "已等满 0s" <<< "$err")" = 4:1 ]
+
+# 两个默认值决定「只错峰」有多松，各钉一次。走 main() 的真实取值路径，只换掉要花时间的那一步，把它收到的数印出来
+admit_default() {  # admit_default <替换语句>
+  python3 -B -c "import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+import heavy_slot
+heavy_slot.exec_command = lambda command: 0
+$1
+heavy_slot.main(['admit', '--', 'true'])" "$SLOT"
+}
+normal
+default_wait=$(unset HEAVY_ADMIT_WAIT_MAX; admit_default 'heavy_slot.wait_for_admission = lambda **asked: print(round(asked["wait_max"]))')
+expect "admit 默认最多等 90 秒（默认值=${default_wait}）" [ "$default_wait" = 90 ]
+default_settle=$(unset HEAVY_ADMIT_SETTLE; admit_default 'heavy_slot.seconds_until_settled = lambda last, settle: print(round(settle)) or 0.0')
+expect "admit 默认两次放行隔 15 秒（默认值=${default_settle}）" [ "$default_settle" = 15 ]
+readings "2 50 2 100"
+
+# 等满的也要互相隔开：报到 1 秒以上（上限 0.3）说明早就等满了，而且判过之后仍没放
+stamp_record "$(date +%s)"
+HEAVY_REPORT=0 HEAVY_ADMIT_SETTLE=$FOREVER start late admit --label late --wait-max 0.3 -- true
+expect "等满的仍要和上一个隔开" wait_text "$T/late.err" "等放行 [1-9][0-9]*s，内存压力"
+expect "没隔开之前不放" is_running late
+stamp_record 0
+expect "间隔满了等满的就放行" ends_with late 0
+
+readings "4 5 7 100"
+err=$(slot admit --wait-max 0.4 -- touch "$T/critical" 2>&1); rc=$?
+expect "危急级等满不放行，退 75（rc=${rc}）" [ "$rc" = 75 ]
+expect "危急级不放行说明原因（${err}）" grep -q "内存压力等级 4.*不放行" <<< "$err"
+expect "危急级没有起命令" [ ! -e "$T/critical" ]
+slot admit --wait-max 0.4 --fail-exit 9 -- true 2>/dev/null; rc=$?
+expect "admit 的 --fail-exit 生效（rc=${rc}）" [ "$rc" = 9 ]
+out=$(HEAVY_SLOT_HELD=outer HEAVY_ADMIT_SETTLE=$FOREVER slot admit --wait-max 0.4 -- echo reentrant 2>&1); rc=$?
+expect "已在槽内的 admit 不等、不看内存（rc=$rc out=${out}）" [ "$rc:$out" = "0:reentrant" ]   # 只要等过，stderr 就会多一句
+
+# 排在前面的愿意久等，不许拖住后面已经等满的
+start patient admit --label patient --wait-max $FOREVER -- true
+wait_queued admit-queue patient
+start expired4 admit --label expired4 --wait-max 0.4 -- true
+expect "危急级：等满的不必排到最前就能退" ends_with expired4 75
+readings "2 50 2 100"
+start expired2 admit --label expired2 --wait-max 0.4 -- true
+expect "警告级：等满的不必排到最前就能放行" ends_with expired2 0
+expect "愿意久等的还在等" is_running patient
+normal
+expect "愿意久等的最后也放行" ends_with patient 0
+wait
+
+# 间隔的真实时长：两次放行一前一后跑完才读记录，中间没有别人会覆盖它
+slot admit -- true 2>/dev/null
+before=$(epoch_of_record)
+HEAVY_ADMIT_SETTLE=2 slot admit -- true 2>/dev/null
+after=$(epoch_of_record)
+expect "内存正常时连续两次放行也隔开 settle（${before} → ${after}）" is_gap_at_least "$before" "$after" 2
+
+# 记录在未来（时钟往回拨过）不算数，不能一直等；死票不挡路
+stamp_record 99999999999
+HEAVY_ADMIT_SETTLE=$FOREVER start future admit --label future -- true
+expect "放行记录在未来时不干等" ends_with future 0
+stamp_record 0
+dead="$HEAVY_SLOT_DIR/admit-queue/0-00000000000000000001-99999.json"
+echo '{"label":"dead"}' > "$dead"
+start after_dead admit --label after_dead --wait-max $FOREVER -- true
+expect "主人已死的票不挡放行" ends_with after_dead 0
+expect "主人已死的放行票被清掉" [ ! -e "$dead" ]
+rm -f "$dead"
+wait
 
 echo "heavy_slot: $pass 通过, $fail 失败"
 [ "$fail" -eq 0 ]

@@ -2,7 +2,7 @@
 # memory_watermark.sh 的判别力自证：正常 → 零输出；压力警告或空闲低于提醒线 → ⚠；压力危急 → ⛔；读数坏 → 静默。
 # 跑法：bash scripts/hooks/tests/test_memory_watermark.sh
 # 变异验证：HOOK=<把 -ge 改成 -gt 的副本> → 「空闲正好等于提醒线不提醒」转红；去掉危急分支 →「压力危急」转红；
-#   把 && 改成 || →「压力正常但空闲不足」转红。
+#   把 && 改成 || →「压力正常但空闲不足」转红；把 admit 和 run 对调 →「普通脚本指向」「多 worker 测试指向」「去处说明一致」转红。
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HOOK=${HOOK:-$HERE/../memory_watermark.sh}
@@ -20,9 +20,12 @@ out=$(run '1 19 3.0')
 expect "压力正常但空闲不足也提醒（${out}）" grep -q "⚠ 本机内存吃紧（压力等级 1.*空闲 19%" <<< "$out"
 out=$(run '2 40 6.7')
 expect "压力警告提醒，带 swap 读数（${out}）" grep -q "⚠ 本机内存吃紧（压力等级 2.*swap 已用 6.7G" <<< "$out"
-expect "提醒里指向重任务槽" grep -q "heavy_slot.py run" <<< "$out"
+expect "普通脚本指向放行口 admit（${out}）" grep -qE "普通脚本走[^；]*heavy_slot\.py admit --label" <<< "$out"
+expect "多 worker 测试指向重任务槽 run（${out}）" grep -qE "多 worker 测试走[^；]*heavy_slot\.py run --label" <<< "$out"
+expect "路径留给会话的 shell 展开，不在 hook 里展开（${out}）" grep -qF 'python3 $HOME/Desktop' <<< "$out"
 out=$(run '4 8 7.5')
 expect "压力危急强提醒（${out}）" grep -q "⛔ 本机内存告急" <<< "$out"
+expect "压力危急时去处说明一致（${out}）" grep -qE "普通脚本走[^；]*admit.*多 worker 测试走[^；]*run" <<< "$out"
 out=$(run '2 40')
 expect "没有 swap 读数时照常提醒、不留空括号（${out}）" grep -q "空闲 40%）" <<< "$out"
 expect "压力读数坏时静默" [ -z "$(run 'abc 40 1.0')" ]

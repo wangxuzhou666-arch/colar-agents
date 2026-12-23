@@ -15,7 +15,7 @@
 #
 # 自证测试：bash scripts/hooks/tests/test_bash_pitfall_guard.sh —— 每条规则都有正例（必 deny）
 # 与反例（必放行，含各规则明写的放行例外）。改任何规则先跑它；新规则不带正反用例不许进。
-# 已知限制：heredoc 正文也在被扫的命令串里（规则 5 / 8 / 9 / 10 除外，它们的判定器会跳过 heredoc 正文），
+# 已知限制：heredoc 正文也在被扫的命令串里（规则 5 / 8 / 9 / 10 / 11 除外，它们的判定器会跳过 heredoc 正文），
 #           往文件里写含这些形状的内容请用 Write/Edit 工具。
 
 input=$(cat 2>/dev/null || true)
@@ -204,6 +204,42 @@ if [ -z "$suggest" ]; then
           fi ;;
       esac ;;
   esac
+fi
+
+# ---- 规则 11：内存吃紧时，没走放行口就起新的脚本 / 测试 / 容器 ----
+# 多个子 agent 几乎同时各起一个吃内存的脚本，会在一两分钟内压垮整机；子 agent 没有「用户发话」那一刻，
+# memory_watermark（UserPromptSubmit）提醒不到它们，PreToolUse 才拦得到。规则 10 只认多 worker 的 pytest，单进程脚本归这里。
+# 准入判据的例外同规则 8：后果是整机重启、所有会话的进行中工作一起丢，踩一次就够。
+# 吃紧 = heavy_slot.py 的内存闸不放行：压力等级不是 1，或空闲百分比 < HEAVY_MIN_FREE_PCT（默认 20）。
+# 拦：压力 2 或空闲不足 → 只拦脚本类（会起一个执行任意代码的新进程）；压力 4 → 连 python -c / heredoc 这类内联也拦。清单见判定器头注。
+# 不拦：内存正常 · 已经走 heavy_slot.py run / admit 的 · 塔台 todo.mjs · 只是提到。
+# 不设 ALLOW 前缀：放行路径就是 admit，它不占重任务槽，没到危急时只错峰、约 90 秒内放行（数字以 heavy_slot.py 的默认值为准）。
+# 下面只是粗筛，让内存正常时不起 python；它只许比 memory_refusal 宽、不许比它严，所以读不到 / 不是整数都交给判定器定。
+# 判定在同目录 mem_gate_check.py（切词同规则 8 / 9 / 10，内存判据 import ../heavy_slot.py）；判定器缺失或异常一律放行。
+if [ -z "$suggest" ]; then
+  if [ -n "${HEAVY_SLOT_FAKE_FILE:-}" ]; then
+    read -r mem_pressure mem_free _ 2>/dev/null < "$HEAVY_SLOT_FAKE_FILE"
+  else
+    { read -r mem_pressure; read -r mem_free; } < <(sysctl -n kern.memorystatus_vm_pressure_level kern.memorystatus_level 2>/dev/null)
+  fi
+  if [ "$mem_pressure" = 1 ] && [ "$mem_free" -ge "${HEAVY_MIN_FREE_PCT:-20}" ] 2>/dev/null; then
+    : # 内存正常
+  else
+    mem_checker="$(dirname "${BASH_SOURCE[0]}")/mem_gate_check.py"
+    if [ -f "$mem_checker" ]; then
+      mem_hit=$(printf '%s' "$cmd" | python3 "$mem_checker" 2>/dev/null | head -n 1 || true)
+      if [ -n "$mem_hit" ]; then
+        IFS=$'\t' read -r mem_kind mem_reading mem_segment <<< "$mem_hit"
+        suggest="本机内存吃紧（${mem_reading}），先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ，也就是 …/heavy_slot.py admit --label <名> -- <原命令>；它前面的 cd、环境变量赋值和后面的管道、重定向、heredoc 都留在原位。admit 不占重任务槽，内存一缓就放行、一次只放一个。真正吃内存的活（模型推理 / 训练、大批量生成）别在本机硬等，挪到云端；多 worker 的 pytest（-n ≥2）用 heavy_slot.py run，不用 admit"
+        # 内联类只在危急级才拦；另一半看粗筛读到的压力，和判定器那次读数差一瞬只影响措辞
+        if [ "$mem_kind" = inline ] || [ "$mem_pressure" = 4 ]; then
+          suggest="${suggest}。现在是危急级：admit 等满也不会放行（退 75），别反复重试，先告诉 Colar，或把活挪到云端。只是改几行文本就用 Edit / Write 工具，不用起进程"
+        else
+          suggest="${suggest}。现在还没到危急级，只是错峰：最多等约 90 秒就会放行（同时有几个在等时，后面的每个再晚 15 秒），默认的 2 分钟前台超时通常够用；被包的命令本身耗时长，再用 run_in_background 或加大 timeout"
+        fi
+      fi
+    fi
+  fi
 fi
 
 [ -z "$suggest" ] && exit 0

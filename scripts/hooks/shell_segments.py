@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """bash_pitfall_guard 判定器共用的 shell 切词：把整条 Bash 命令切成一个个简单命令，找出真正的命令词。
 
-使用方：docker_prune_check.py（规则 8）、git_safety_check.py（规则 9）。
+使用方：docker_prune_check.py（规则 8）、git_safety_check.py（规则 9）、heavy_task_check.py（规则 10）、
+mem_gate_check.py（规则 11）。
 入口 first_hit(cmd, leaf)：对每个简单命令调用 leaf(命令词 basename, 其后的词, 赋值前缀集合)，
-返回第一个非空结果；bash|sh|zsh -c '<脚本>' 与 eval 的脚本递归检查。
+返回第一个非空结果；bash|sh|zsh -c '<脚本>' 与 eval 的脚本递归检查。keep_path=True 时 leaf 收到的是原样的命令词
+（要认 .venv/bin/x 这类路径、或 $PY 这类变量的判定器用）。
+runner_inner(base, rest)：剥掉 uv / poetry / pipenv run 与 wt run <名>，给出被包的那段词。
 
 切词口径（宁漏勿误，与 guard 其余规则一致）：
   - 引号内是字面量；双引号整段视为字面量，所以 "$(cmd)" 这类双引号内的命令替换不检查
   - 在 ; && || | & 换行 $( ) ` 处断开；注释与 heredoc 正文跳过；反斜杠换行是续行
   - 引号不平衡 → 不切（调用方放行），不猜
-  - 命令词前的 VAR=… 赋值、if / do / ! 等保留字、sudo / env / xargs / nice / timeout 包装都跳过；
+  - 命令词前的 VAR=… 赋值、if / do / ! 等保留字、WRAPPERS 里的包装（sudo / env / timeout / sandbox-exec …）都跳过；
     赋值词收进集合交给 leaf（放行前缀 ALLOW_*=1 就靠它，也认 sudo / env 之后的赋值）
   - ssh host '…' 是远端命令、用变量间接调用（d=docker; $d rmi x）都不检查
   - <<< 是 here-string：它和紧跟的那一个词是 stdin 内容，不进词列表；没有正文，后面的行照常切
@@ -34,7 +37,15 @@ WRAPPERS = {
     "nice": {"-n"},
     "xargs": {"-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a"},
     "timeout": {"-s", "-k"},
+    "time": {"-o"},     # 只管 /usr/bin/time -l 这种带路径的；裸 time 是保留字，在 KEYWORDS 里
+    "sandbox-exec": {"-p", "-f", "-n", "-D"},
 }
+# 运行器 → run 之后、被包命令之前固定占几个词（wt run <名> …）
+RUNNERS = {"uv": 0, "poetry": 0, "pipenv": 0, "wt": 1}
+RUNNER_VALUE_OPTS = {"--with", "-w", "--with-editable", "--with-requirements", "-p", "--python", "--project", "-P",
+                     "--directory", "-C", "--package", "--extra", "--no-extra", "--group", "--no-group", "--only-group",
+                     "--env-file", "--index", "--default-index", "--index-url", "-i", "--extra-index-url",
+                     "--find-links", "-f", "--config-file", "--cache-dir"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 MAX_DEPTH = 3
 # 结束符落在空段上时也要覆盖前一个结束符的「硬边界」：括号 / 命令替换 / 反引号 / 后台符会换掉执行上下文，
@@ -242,7 +253,25 @@ def command_index(words):
     return assigns, i
 
 
-def first_hit(cmd, leaf, depth=0):
+def runner_inner(base, rest):
+    """`uv run [选项] <命令…>`、`wt run <名> <命令…>` 里被包的那段词；不是运行器、或后面没有命令返回 []。
+    uv run 能直接吃脚本文件和 -m 模块，这两种补上 python，判定器就只用认一种形状。"""
+    if base not in RUNNERS:
+        return []
+    args = rest[skip_options(rest, RUNNER_VALUE_OPTS):]
+    if args[:1] != ["run"]:
+        return []
+    args = args[1 + RUNNERS[base]:]
+    start = skip_options(args, RUNNER_VALUE_OPTS)
+    options, inner = set(args[:start]), args[start:]
+    if inner and options & {"-m", "--module"}:
+        return ["python", "-m", *inner]
+    if inner and (inner[0].endswith(".py") or options & {"-s", "--script"}):
+        return ["python", *inner]
+    return inner
+
+
+def first_hit(cmd, leaf, depth=0, keep_path=False):
     if depth > MAX_DEPTH:
         return None
     for words in split_segments(cmd) or []:
@@ -252,11 +281,11 @@ def first_hit(cmd, leaf, depth=0):
         base, rest = words[i].rsplit("/", 1)[-1], words[i + 1:]
         if base in SHELLS:
             script = next((rest[k + 1] for k, a in enumerate(rest[:-1]) if SHELL_C.fullmatch(a)), None)
-            hit = first_hit(script, leaf, depth + 1) if script is not None else None
+            hit = first_hit(script, leaf, depth + 1, keep_path) if script is not None else None
         elif base == "eval":
-            hit = first_hit(" ".join(rest), leaf, depth + 1)
+            hit = first_hit(" ".join(rest), leaf, depth + 1, keep_path)
         else:
-            hit = leaf(base, rest, assigns)
+            hit = leaf(words[i] if keep_path else base, rest, assigns)
         if hit:
             return hit
     return None
