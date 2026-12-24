@@ -83,7 +83,8 @@ mkdir -p "$DEV/scripts"
 gitq init -b main "$DEV"
 cp "$INSTALLER" "$DEV/scripts/install_mem_watchdog.sh"
 NO_SCRIPT=$(commit_dev no-script)
-cp "$SCRIPTS/mem_watchdog.py" "$SCRIPTS/heavy_slot.py" "$DEV/scripts/"
+cp "$SCRIPTS"/{mem_watchdog,heavy_slot,worker_bid,worker_route}.py "$DEV/scripts/"
+mkdir "$DEV/scripts/hooks"; cp "$SCRIPTS"/hooks/{heavy_task_check,shell_segments}.py "$DEV/scripts/hooks/"
 LOCAL_MAIN=$(commit_dev local-main)
 gitq -C "$DEV" checkout --detach
 echo 1 > "$DEV/release"; MERGED=$(commit_dev merged)

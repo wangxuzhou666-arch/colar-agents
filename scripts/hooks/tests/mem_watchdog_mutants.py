@@ -304,7 +304,7 @@ def run_suite(root: Path, target: str, needs_e2e: bool):
 
 def copy_scripts(root: Path) -> None:
     (root / "hooks").mkdir()
-    for relative in [*SUITES, "heavy_slot.py"]:
+    for relative in [*SUITES, "heavy_slot.py", "worker_bid.py", "worker_route.py", "hooks/heavy_task_check.py", "hooks/shell_segments.py"]:
         shutil.copy(SCRIPTS / relative, root / relative)
 
 

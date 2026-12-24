@@ -464,6 +464,8 @@ python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py status
 python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py run --priority gate --label x -- pytest -n auto api/tests
 cd /x && MUT_TMP=$PWD/muttmp JOBS=8 python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label mut -- python3 mut2.py $PWD/snap > mut_all.out 2>&1
 H=$HOME/Desktop/colar-agents/scripts/heavy_slot.py; python3 $H admit --label x -- python3 x.py
+python3 $HOME/Desktop/colar-agents/scripts/worker_run.py status
+W=$HOME/Desktop/colar-agents/scripts/worker_run.py; cd /x && python3 $W run --mem 12G --label x -- .venv/bin/pytest -n 8 api/tests
 /x/.venv/bin/python -u /Users/colar/Desktop/colar-agents/scripts/mem_watchdog.py --once
 git status --short && git log -n 5
 gh pr view 12 --json title
@@ -533,7 +535,8 @@ expect_deny  "R11 多 worker pytest 仍归规则 10"     "pytest -n auto"    "�
 mem "$CRITICAL"
 expect_deny  "R11 危急级连 heredoc 文本改写也拦"    "$mem_heredoc_edit" "先别直接起：python3 - "
 expect_deny  "R11 危急级提示说清等满也不放行"       "python3 x.py"      "危急级：admit 等满也不会放行"
-expect_deny  "R11 危急级提示先告诉 Colar 或挪云端"  "python3 x.py"      "先告诉 Colar，或把活挪到云端"
+expect_deny  "R11 危急级提示去不了工作机的先告诉 Colar" "python3 x.py"   "去不了的先告诉 Colar"
+expect_deny  "R11 提示别的命令怎么去工作机"         "python3 x.py"      "加 --anywhere 也能去"
 expect_deny  "R11 内联被拦时指向 Edit / Write"      "$mem_heredoc_edit" "Edit / Write"
 expect_allow "R11 危急级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
 
