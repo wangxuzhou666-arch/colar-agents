@@ -18,7 +18,7 @@ Mac 经 SSH 把代码送过去，在那边跑，日志实时回来。连接只�
 
 ## When to Use
 
-- 全量测试、构建、模型推理这类重任务，Mac 上要排队或内存吃紧
+- 全量测试、构建、模型推理这类重任务，Mac 上要排队、内存吃紧或 CPU 满了
 - 要 N 卡（CUDA）
 - heavy_slot 的输出提到工作机，要弄清它怎么判的
 - 派出去的任务红了、断了，要决定下一步
@@ -39,6 +39,8 @@ Mac 经 SSH 把代码送过去，在那边跑，日志实时回来。连接只�
 python3 ~/Desktop/colar-agents/scripts/heavy_slot.py run --label <名字> -- <原来的命令>
 ```
 
+- 不想占重任务槽就把 `run` 换成 `admit`。两样都闲时直接在 Mac 起；要排队就两边一起排；Mac 的 CPU 满了（≥ 85%）先问工作机，约 30 秒没接下再两边一起等。
+  CPU 满时直接敲测试命令会被 hook 拦下来，提示里就是这个写法。几秒就跑完的加 `--here`。
 - 公认的测试和检查自动两边排：pytest、unittest、`vitest run`、jest、`node --test`、`tsx --test`、`tsc --noEmit`、eslint、`ruff check`、
   mypy、pyright。写在 `npm test`、`uv run`、`bash -c` 里面的也认得，只有 pytest 例外：直接写，套在 `bash -c` 里就只在 Mac 排。
 - 其他命令默认留在 Mac。确定它只用仓里的代码、在哪跑都一样，就加 `--anywhere`。
