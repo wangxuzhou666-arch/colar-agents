@@ -34,10 +34,16 @@
       调大它换不来更多保护（放行后涨不涨它看不见，真失控的进程由 mem_watchdog 处理），只会让内存一直偏紧时所有会话跟着停工；
       而且要留在 Bash 工具默认的 2 分钟前台超时以内。改这个数要同步改 bash_pitfall_guard 规则 11 的提示。
 
+  工作机（同目录 worker_run.py）：能去的命令同时也去那边排，谁先轮到就在谁那里跑，日志和退出码照常从这里出来。
+    · 哪些能去：公认的测试 / 检查自动去（判定在 worker_route.py），其余要加 --anywhere；--here、部署门、要读标准输入的只在本机。
+    · run 给工作机 HEAVY_WORKER_HEAD_START 秒领先时间，过了还没接下，本机有空就本机跑；admit 只在内存吃紧时才去问工作机。
+    · 在那边没过的和跳过的，由本机再跑一遍那几条（规则在 worker_bid.py）。连不上工作机时和没有它一样，只是在本机排。
+
 用法：
-  heavy_slot.py run [--priority P] [--label L] [--wait-max S] [--fail-exit N] -- <命令…>
+  heavy_slot.py run [--priority P] [--label L] [--wait-max S] [--fail-exit N] [--here | --anywhere] -- <命令…>
       排队拿槽，然后 exec 成该命令（pid 不变），环境里带 HEAVY_SLOT_HELD=<label>。
-  heavy_slot.py admit [--label L] [--wait-max S] [--fail-exit N] -- <命令…>
+      --here：只在本机跑。--anywhere：这条命令只用到仓里的代码、不碰本机别的东西，在哪跑都一样。
+  heavy_slot.py admit [--label L] [--wait-max S] [--fail-exit N] [--here | --anywhere] -- <命令…>
       不占槽，等内存缓下来再 exec 成该命令；不带 HEAVY_SLOT_HELD（它没占槽，里面再调 run 仍要排队）。
   heavy_slot.py acquire --fd N --holder-pid PID [--priority P] [--label L] [--wait-max S] [--fail-exit N]
       给 bash 用：调用方先 `exec 7>>"$(heavy_slot.py lockfile)"`，本命令对继承来的 fd 7 加锁后退出。锁挂在打开文件描述上，
@@ -48,12 +54,13 @@
       字段见 collect_status；改字段名要同步改塔台的 server/heavySlot.ts。
   重入：环境里已有 HEAVY_SLOT_HELD（已经在某个槽里）→ run / admit 直接 exec、acquire 直接成功，不再排队。
 
-退出码：run / admit 成功时就是被包命令的退出码；没拿到槽（排队超时 / 磁盘不足 / 旋钮不合法）、admit 等满仍危急
+退出码：run / admit 成功时就是被包命令的退出码（在工作机上跑的也一样）；没拿到槽（排队超时 / 磁盘不足 / 旋钮不合法）、admit 等满仍危急
   → --fail-exit（默认 75 = EX_TEMPFAIL）。
 
 旋钮（环境变量）：HEAVY_SLOT_DIR（默认 ~/.cache/heavy-slot）· HEAVY_QUEUE_TIMEOUT（--wait-max 的默认值，3600）·
   HEAVY_POLL（10）· HEAVY_REPORT（300，排队播报间隔）· HEAVY_MIN_FREE_PCT（20）· HEAVY_MEM_WAIT_MAX（1800）·
   HEAVY_MIN_DISK_GB（20）· HEAVY_ADMIT_WAIT_MAX（admit 的 --wait-max 默认值，90）· HEAVY_ADMIT_SETTLE（15，两次放行的最小间隔）·
+  HEAVY_WORKER_HEAD_START（30）· HEAVY_WORKER_RUN（worker_run.py 的路径，指到不存在的文件 = 不用工作机）·
   HEAVY_SLOT_FAKE_FILE（测试注入：一行「压力等级 空闲百分比 swap已用GB 磁盘剩余GB」，每次读数重读，读不了的项当「读不到」，
   不回退真实读数；bash_pitfall_guard 规则 11 的粗筛也读它）。
 
@@ -74,12 +81,19 @@ import fcntl
 import json
 import os
 import re
+import select
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple, Optional
+
+import worker_bid
+import worker_route
 
 PRIORITIES = {"deploy": 0, "gate": 1, "snapshot": 2, "adhoc": 3}
 HELD_ENV = "HEAVY_SLOT_HELD"
@@ -263,9 +277,15 @@ def holder_summary(holder: dict) -> str:
     return f"{holder.get('label', '?')}（pid {holder.get('pid', '?')}，{holder.get('started', '?')} 起）"
 
 
+def append_history(directory: Path, record: dict) -> None:
+    with open(directory / "history.log", "a", encoding="utf-8") as log:
+        log.write(json.dumps({**record, "cwd": os.getcwd()}, ensure_ascii=False) + "\n")
+
+
 def wait_for_slot(slot_fd: int, *, priority: str, label: str, holder_pid: int, wait_max: float,
-                  command: list[str]) -> dict:
-    """排队直到拿到槽（返回时 slot_fd 上持有独占锁）；拿不到抛 SlotError。"""
+                  command: list[str], hint: str = "", bid: Optional[worker_bid.Bid] = None) -> Optional[str]:
+    """排队直到拿到槽：返回 None，此时 slot_fd 上持有独占锁。工作机先接下了：返回那边的任务号，不占槽。都没有就抛 SlotError。
+    hint 只在第一次播报时带上。"""
     directory = slot_dir()
     poll = knob("HEAVY_POLL", 10) or 0.1
     report_every = knob("HEAVY_REPORT", 300)
@@ -273,23 +293,28 @@ def wait_for_slot(slot_fd: int, *, priority: str, label: str, holder_pid: int, w
     mem_wait_max = knob("HEAVY_MEM_WAIT_MAX", 1800)
     min_disk = knob("HEAVY_MIN_DISK_GB", 20)
 
-    readings = read_readings()
-    if readings.disk_free_gb is not None and readings.disk_free_gb < min_disk:
-        raise SlotError(f"磁盘只剩 {readings.disk_free_gb:.0f}G，低于 {min_disk:.0f}G，不放行（硬跑会写不了临时文件、报假红）。"
-                        "先腾空间：du -sh ~/artifacts/*/tmp ~/.wt/* | sort -h | tail；不用的工作树 wt rm / wt park")
-
     ticket = Ticket(directory / "queue", priority, label, holder_pid, command)
     start = time.monotonic()
     last_report = None
     mem_refused_since = None
+    has_had_disk = False
     try:
         while True:
+            job = bid.poll() if bid else None
+            if job:
+                return job
+            is_worker_waiting = bid is not None and bid.is_alive()
+            readings = read_readings()      # 每轮重读：等工作机的时候磁盘腾出来了，就该在本机跑，不能一直占着队头
+            is_disk_short = readings.disk_free_gb is not None and readings.disk_free_gb < min_disk
+            has_had_disk = has_had_disk or not is_disk_short
+            if not (has_had_disk or is_worker_waiting):     # 够过一次就算排上了：别的任务写临时文件的一时波动，不该把排了很久的赶出去
+                raise SlotError(f"磁盘只剩 {readings.disk_free_gb:.0f}G，低于 {min_disk:.0f}G，不放行（硬跑会写不了临时文件、报假红）。"
+                                "先腾空间：du -sh ~/artifacts/*/tmp ~/.wt/* | sort -h | tail；不用的工作树 wt rm / wt park")
             now = time.monotonic()
             live = live_tickets(directory / "queue", ticket.path)
             ahead = live.index(ticket.path)
-            reason = None
-            if ahead == 0 and try_lock(slot_fd):
-                readings = read_readings()
+            reason = "磁盘不够，只等工作机" if is_disk_short and is_worker_waiting else None
+            if reason is None and ahead == 0 and try_lock(slot_fd):
                 reason = memory_refusal(readings, min_free)
                 if reason is None:
                     break
@@ -305,21 +330,25 @@ def wait_for_slot(slot_fd: int, *, priority: str, label: str, holder_pid: int, w
                 raise SlotError(f"排队 {waited:.0f}s 没拿到槽（上限 {wait_max:.0f}s）；{wait_on}。"
                                 f"看全貌：python3 {Path(__file__).resolve()} status")
             if last_report is None or now - last_report >= report_every:
-                print(f"heavy-slot: [{label}] 排队 {waited:.0f}s，{wait_on}", file=sys.stderr)
+                print(f"heavy-slot: [{label}] 排队 {waited:.0f}s，{wait_on}{hint if last_report is None else ''}", file=sys.stderr)
                 last_report = now
-            time.sleep(poll)
+            pause = bid.pause if bid else time.sleep
+            pause(poll)
     finally:
         ticket.close()
 
+    job = bid.withdraw() if bid else None       # 槽到手了才撤：先撤的话，槽又被别人抢走就两头落空
+    if job:
+        fcntl.flock(slot_fd, fcntl.LOCK_UN)
+        return job
     waited = round(time.monotonic() - start, 1)
     record = {"pid": holder_pid, "label": label, "priority": priority, "started": now_iso(), "waited_sec": waited,
               "started_under_memory_pressure": reason is not None, "readings": readings._asdict(), "command": command}
     (directory / "holder.json").write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
-    with open(directory / "history.log", "a", encoding="utf-8") as log:
-        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    append_history(directory, {**record, "where": "mac"})
     if waited >= 1:
         print(f"heavy-slot: [{label}] 拿到槽，排队 {waited:.0f}s（{readings.describe()}）", file=sys.stderr)
-    return record
+    return None
 
 
 # ───────────────────────── 放行口 ─────────────────────────
@@ -330,8 +359,9 @@ def seconds_until_settled(last_admission: dict, settle: float) -> float:
     return settle - since if 0 <= since < settle else 0.0
 
 
-def wait_for_admission(*, label: str, wait_max: float, command: list[str]) -> None:
-    """等到可以起为止（返回时已记下放行时刻，不留任何锁）；等满仍危急抛 SlotError。"""
+def wait_for_admission(*, label: str, wait_max: float, command: list[str], hint: str = "",
+                       bid: Optional[worker_bid.Bid] = None) -> Optional[str]:
+    """等到可以起为止：返回 None，已记下放行时刻，不留任何锁。工作机先接下了：返回那边的任务号。等满仍危急抛 SlotError。"""
     directory = slot_dir()
     record_path = directory / "admit.json"
     poll = knob("HEAVY_POLL", 10) or 0.1
@@ -345,6 +375,9 @@ def wait_for_admission(*, label: str, wait_max: float, command: list[str]) -> No
     last_report = None
     try:
         while True:
+            job = bid.poll() if bid else None
+            if job:
+                return job
             now = time.monotonic()
             waited = now - start
             has_expired = waited >= wait_max
@@ -356,7 +389,7 @@ def wait_for_admission(*, label: str, wait_max: float, command: list[str]) -> No
                 reason = memory_refusal(readings, min_free)
                 if has_expired and readings.pressure == PRESSURE_CRITICAL:
                     raise SlotError(f"等了 {waited:.0f}s（上限 {wait_max:.0f}s），{reason}，不放行（{readings.describe()}）。"
-                                    "现在起只会把整机压垮：过会儿再试，或挪到云端跑")
+                                    f"现在起只会把整机压垮，过会儿再试{hint}")
                 settle_left = seconds_until_settled(read_json(record_path), settle)
                 if settle_left == 0 and (reason is None or has_expired):
                     record_path.write_text(json.dumps({"pid": os.getpid(), "label": label, "admitted": now_iso(),
@@ -365,17 +398,90 @@ def wait_for_admission(*, label: str, wait_max: float, command: list[str]) -> No
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 wait_on = reason or f"刚放行过一个，还差 {settle_left:.0f}s 满 {settle:.0f}s 间隔"
             if last_report is None or now - last_report >= report_every:
-                print(f"heavy-slot: [{label}] 等放行 {waited:.0f}s，{wait_on}", file=sys.stderr)
+                print(f"heavy-slot: [{label}] 等放行 {waited:.0f}s，{wait_on}{hint if last_report is None else ''}", file=sys.stderr)
                 last_report = now
-            time.sleep(min(pause for pause in (poll, settle_left, wait_max - waited) if pause > 0))
+            pause = bid.pause if bid else time.sleep
+            pause(min(seconds for seconds in (poll, settle_left, wait_max - waited) if seconds > 0))
     finally:
         ticket.close()
         os.close(lock_fd)
 
+    job = bid.withdraw() if bid else None
+    if job:
+        return job
     if reason is not None:
         print(f"heavy-slot: ⚠ {reason}，已等满 {wait_max:.0f}s，照常放行（{readings.describe()}）", file=sys.stderr)
     elif waited >= 1:
         print(f"heavy-slot: [{label}] 放行，等了 {waited:.0f}s（{readings.describe()}）", file=sys.stderr)
+    return None
+
+
+# ───────────────────────── 两边一起排 ─────────────────────────
+
+def has_piped_stdin() -> bool:
+    """标准输入接了管道或文件：命令多半要读它，送不过去。"""
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (AttributeError, ValueError, OSError):       # 标准输入关着
+        return False
+    if stat.S_ISSOCK(mode):         # 会话起的命令，标准输入可能是一直开着、没有数据的套接字
+        return bool(select.select([sys.stdin], [], [], 0)[0])
+    return stat.S_ISFIFO(mode) or stat.S_ISREG(mode)
+
+
+def plan_for_worker(args, command: list[str]) -> tuple[Optional[worker_route.Route], str]:
+    """(去工作机的话在那边怎么跑, 去不了时给调用方的提示)。只能在本机跑时第一项是 None。"""
+    if args.here or not worker_bid.WORKER_RUN.is_file() or getattr(args, "priority", None) == "deploy":
+        return None, ""
+    if has_piped_stdin():
+        return None, "。没去工作机：标准输入接着管道或文件，送不过去；命令不读它的话，末尾加 < /dev/null"
+    try:
+        return worker_route.plan(command, Path.cwd(), anywhere=args.anywhere), ""
+    except worker_route.StayHere as reason:
+        return None, f"。没去工作机：{reason}；它要是只用到仓里的代码、不碰本机别的东西，就在 -- 前面加 --anywhere，两边一起排"
+
+
+def run_admitted(command: list[str], label: str) -> Optional[int]:
+    """在本机跑一条小命令（复核用）：只过放行口、不占槽，跑完返回退出码；内存一直危急、等满了也起不了，返回 None。"""
+    give_up = time.monotonic() + knob("HEAVY_MEM_WAIT_MAX", 1800)       # 大头已经在工作机上跑完了，多等一会儿比整条重来便宜
+    while True:
+        try:
+            wait_for_admission(label=label, wait_max=knob("HEAVY_ADMIT_WAIT_MAX", 90), command=command)
+        except SlotError as err:
+            print(f"heavy-slot: {err}", file=sys.stderr)
+            if time.monotonic() >= give_up:
+                return None
+        else:
+            return worker_bid.exit_status(subprocess.run(command, stdin=subprocess.DEVNULL, check=False).returncode)
+
+
+def run_on_either(route: worker_route.Route, *, label: str, wait_max: float, head_start: float,
+                  wait_here: Callable[[Optional[worker_bid.Bid]], Optional[str]]) -> Optional[int]:
+    """两边一起排。在工作机上跑完了返回退出码；轮到本机了返回 None，由调用方起命令。wait_here 是本机这边的排队。"""
+    with tempfile.TemporaryDirectory(prefix="heavy-slot-", dir=Path("/tmp").resolve()) as cache_dir:
+        while route:
+            asked = time.monotonic()
+            bid = worker_bid.Bid(route, label=label, cache_dir=Path(cache_dir), wait_max=wait_max)
+            bid.wait_result(head_start)     # 先不入队：排在队头却不抢槽，会白白挡住后面的
+            try:
+                job = wait_here(bid)
+            except SlotError:
+                job = bid.withdraw()
+                if not job:
+                    raise
+            if not job:
+                print(f"heavy-slot: [{label}] 轮到本机了，在本机跑", file=sys.stderr)
+                return None
+            record = {"label": label, "started": now_iso(), "waited_sec": round(time.monotonic() - asked, 1), "where": "worker",
+                      "job": job, "command": route.command}
+            exit_code = worker_bid.follow(job)
+            verdict = worker_bid.settle(route, job, exit_code, Path(cache_dir), lambda command: run_admitted(command, label))
+            append_history(slot_dir(), {**record, "ended": now_iso(), "exit_code": exit_code, "final": verdict.exit_code})
+            if verdict.exit_code is not None:
+                return verdict.exit_code
+            route = verdict.next_route
+    wait_here(None)
+    return None
 
 
 # ───────────────────────── 子命令 ─────────────────────────
@@ -399,18 +505,42 @@ def exec_command(command: list[str]) -> int:
 def cmd_run(args) -> int:
     command = wrapped_command(args)
     if not os.environ.get(HELD_ENV):
+        label = args.label or Path(command[0]).name
         fd = os.open(lockfile_path(), os.O_RDWR | os.O_CREAT, 0o644)
-        wait_for_slot(fd, priority=args.priority, label=args.label or Path(command[0]).name,
-                      holder_pid=os.getpid(), wait_max=args.wait_max, command=command)
+        route, hint = plan_for_worker(args, command)
+
+        def wait_here(bid: Optional[worker_bid.Bid] = None) -> Optional[str]:
+            return wait_for_slot(fd, priority=args.priority, label=label, holder_pid=os.getpid(), wait_max=args.wait_max,
+                                 command=command, hint=hint, bid=bid)
+
+        if route is None:
+            wait_here()
+        else:
+            exit_code = run_on_either(route, label=label, wait_max=args.wait_max, head_start=knob("HEAVY_WORKER_HEAD_START", 30),
+                                      wait_here=wait_here)
+            if exit_code is not None:
+                return exit_code
         os.set_inheritable(fd, True)
-        os.environ[HELD_ENV] = args.label or Path(command[0]).name
+        os.environ[HELD_ENV] = label
     return exec_command(command)
 
 
 def cmd_admit(args) -> int:
     command = wrapped_command(args)
     if not os.environ.get(HELD_ENV):
-        wait_for_admission(label=args.label or Path(command[0]).name, wait_max=args.wait_max, command=command)
+        label = args.label or Path(command[0]).name
+        is_tight = memory_refusal(read_readings(), min_free_pct()) is not None
+        route, hint = plan_for_worker(args, command) if is_tight else (None, "")    # 内存正常就直接在本机起，不去麻烦工作机
+
+        def wait_here(bid: Optional[worker_bid.Bid] = None) -> Optional[str]:
+            return wait_for_admission(label=label, wait_max=args.wait_max, command=command, hint=hint, bid=bid)
+
+        if route is None:
+            wait_here()
+        else:
+            exit_code = run_on_either(route, label=label, wait_max=args.wait_max, head_start=0, wait_here=wait_here)
+            if exit_code is not None:
+                return exit_code
     return exec_command(command)
 
 
@@ -505,6 +635,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         p.add_argument("--wait-max", type=float, default=None)
         p.add_argument("--fail-exit", type=int, default=DEFAULT_FAIL_EXIT)
         if name in ("run", "admit"):
+            place = p.add_mutually_exclusive_group()
+            place.add_argument("--here", action="store_true")
+            place.add_argument("--anywhere", action="store_true")
             p.add_argument("command", nargs=argparse.REMAINDER)
         else:
             p.add_argument("--fd", type=int, required=True)

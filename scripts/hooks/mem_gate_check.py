@@ -22,8 +22,8 @@ stdin 喂整条 Bash 命令；命中时 stdout 打印一行，制表符分隔：
   - 上述命令被 uv / poetry / pipenv run、wt run <名>、sudo / env / timeout / bash -c 等包着；uv run x.py
 内联类：python -c、python 从 stdin 读（-、heredoc、管道）、node -e / -p / stdin；以及 LIGHT_TOOLS（格式化、语法检查）。
 不命中：
-  - NEVER_GATED：heavy_slot.py（已走 run / admit 的就是它）、mem_watchdog.py、塔台的 session-board/scripts/todo.mjs
-    （每个会话每轮都要调，拦了会卡死流程）。写死，不做成配置
+  - NEVER_GATED：heavy_slot.py（已走 run / admit 的就是它）、worker_run.py（活在工作机上跑，本机只传代码和等；内存越紧越该用它）、
+    mem_watchdog.py、塔台的 session-board/scripts/todo.mjs（每个会话每轮都要调，拦了会卡死流程）。写死，不做成配置
   - 只问版本 / 帮助；只是「提到」（grep / echo 的参数、注释、heredoc 正文）
 
 变量当解释器（PY=/x/bin/python; $PY a.py）：只认同一条命令里的字面赋值，换成赋的值再判。
@@ -50,7 +50,7 @@ from heavy_slot import PRESSURE_CRITICAL, memory_refusal, min_free_pct, read_rea
 SCRIPT, INLINE = "script", "inline"
 LABEL_MAX = 80
 
-NEVER_GATED = re.compile(r"(?:^|/)(?:heavy_slot\.py|mem_watchdog\.py|session-board/scripts/todo\.mjs)$")
+NEVER_GATED = re.compile(r"(?:^|/)(?:heavy_slot\.py|worker_run\.py|mem_watchdog\.py|session-board/scripts/todo\.mjs)$")
 INFO_FLAGS = {"--help", "--version"}
 # 当 python -m 模块、或 .venv/bin 下的程序跑时都不执行项目代码
 LIGHT_TOOLS = {"json.tool", "py_compile", "ruff"}
