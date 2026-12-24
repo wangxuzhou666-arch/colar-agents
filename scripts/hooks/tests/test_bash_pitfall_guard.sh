@@ -540,6 +540,24 @@ expect_deny  "R11 提示别的命令怎么去工作机"         "python3 x.py"  
 expect_deny  "R11 内联被拦时指向 Edit / Write"      "$mem_heredoc_edit" "Edit / Write"
 expect_allow "R11 危急级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
 
+# CPU 满、内存正常：只拦能自动去工作机的测试和检查，别的照常放行
+mem "1 50 2 100 97"
+expect_deny  "R11 CPU 满：测试去工作机"             "pytest -q tests/test_a.py"  "能去工作机跑，先别直接起：pytest -q tests/test_a.py"
+expect_deny  "R11 CPU 满：提示带读数"               "pytest -q tests"   "本机 CPU 满了（CPU 97%）"
+expect_deny  "R11 CPU 满：提示给出能直接套用的改法" "pytest -q tests"   "$SLOT_PY admit --label <名> -- "
+expect_deny  "R11 CPU 满：小测试怎么留在本机"       "pytest -q tests"   "加 --here"
+expect_deny  "R11 CPU 满：cd 之后、带重定向的也认"  "cd / && python3 -m pytest -q tests 2>&1 | tail -5"  "先别直接起：python3 -m pytest -q tests"
+expect_allow "R11 CPU 满：别的脚本照常"             "python3 x.py"
+expect_allow "R11 CPU 满：只能在本机跑的测试照常"   "pytest --lf"
+expect_allow "R11 CPU 满：已经走放行口的照常"       "python3 $SLOT_PY admit --label a -- pytest -q tests"
+expect_allow "R11 CPU 满：只是提到"                 "grep pytest a.md"
+mem "2 50 2 100 97"
+expect_deny  "R11 CPU 满、内存也吃紧：按内存的规矩" "python3 x.py"      "本机内存吃紧"
+mem "1 50 2 100 84"
+expect_allow "R11 CPU 没到线"                       "pytest -q tests"
+mem "1 50 2 100 xx"
+expect_allow "R11 CPU 读不到就放行"                 "pytest -q tests"
+
 # 粗筛口径：guard 里的 bash 判断只是省一次 python，结论必须处处等于 heavy_slot.py 自己的内存闸（含它的默认阈值）
 GUARD_DIR=$(cd "$(dirname "$GUARD")" && pwd)
 for reading in "1 50" "1 20" "1 19" "1 24" "2 90" "4 5" "3 90" "1 xx" "xx 50" "xx 5" ""; do

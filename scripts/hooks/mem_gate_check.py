@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""bash_pitfall_guard 规则 11 的判定器：内存吃紧时，还没走放行口就要起的新工作负载。
+"""bash_pitfall_guard 规则 11 的判定器：内存吃紧时，还没走放行口就要起的新工作负载；CPU 满时，能去工作机却要在本机起的测试和检查。
 
-stdin 喂整条 Bash 命令；命中时 stdout 打印一行，制表符分隔：种类（script / inline）、读数、命中的那段命令。
-未命中不输出、退出码 0。guard 先用 sysctl 粗筛，内存正常时根本不起本脚本；这里重读一遍，以 heavy_slot.memory_refusal 为准。
+stdin 喂整条 Bash 命令；命中时 stdout 打印一行，制表符分隔：种类（script / inline / cpu）、读数、命中的那段命令。
+未命中不输出、退出码 0。guard 先用 sysctl 粗筛，两样都正常时根本不起本脚本；这里重读一遍，内存以 heavy_slot.memory_refusal 为准，
+CPU 以 heavy_slot.cpu_full_reading 为准。
 
 为什么拦在 PreToolUse：整机压垮发生在 workflow 的子 agent 里——几个子 agent 几乎同时各起一个吃内存的脚本。子 agent 没有
 「用户发话」那一刻，memory_watermark（UserPromptSubmit）提醒不到它们。「这条命令吃不吃内存」从文本看不出来，所以判另一件
@@ -10,6 +11,9 @@ stdin 喂整条 Bash 命令；命中时 stdout 打印一行，制表符分隔：
 
 判据（吃紧 = 压力等级不是 1，或空闲百分比低于 HEAVY_MIN_FREE_PCT）：
   压力 2、或只是空闲不足 → 拦脚本类，放行内联类（agent 大量用它做小的文本改写，占用很小）；压力 4（危急）→ 两类都拦。
+
+CPU 满、内存正常：CPU 满只会变慢，压不垮机器，所以只拦 worker_route 认得出、能自动去工作机的那些，拦下来就真能挪走；
+  别的脚本（跑变异的、算统计的）看不出碰不碰本机的东西，照常放行。
 
 脚本类（会起一个执行任意代码的新工作负载）：
   - python* 跑脚本文件或 -m 模块；node / tsx / ts-node 跑文件，node --test / --run
@@ -34,6 +38,7 @@ stdin 喂整条 Bash 命令；命中时 stdout 打印一行，制表符分隔：
   - 不执行项目代码但也吃内存的程序：ffmpeg、soffice、无头 Chrome、swiftc、claude -p
 切词边界见 shell_segments.py。自证测试：bash scripts/hooks/tests/test_bash_pitfall_guard.sh
 """
+import os
 import re
 import shlex
 import sys
@@ -45,9 +50,10 @@ from shell_segments import ASSIGN, command_index, first_hit, runner_inner, skip_
 
 # 追加在末尾而不是插到最前：scripts/ 里的文件名不许盖住标准库
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-from heavy_slot import PRESSURE_CRITICAL, memory_refusal, min_free_pct, read_readings  # noqa: E402 — 要先补 sys.path
+import worker_route  # noqa: E402 — 要先补 sys.path
+from heavy_slot import PRESSURE_CRITICAL, cpu_full_reading, memory_refusal, min_free_pct, read_readings  # noqa: E402
 
-SCRIPT, INLINE = "script", "inline"
+SCRIPT, INLINE, CPU = "script", "inline", "cpu"
 LABEL_MAX = 80
 
 NEVER_GATED = re.compile(r"(?:^|/)(?:heavy_slot\.py|worker_run\.py|mem_watchdog\.py|session-board/scripts/todo\.mjs)$")
@@ -211,16 +217,41 @@ def find_blocked(cmd, blocked_kinds):
     return first_hit(cmd, leaf, keep_path=True)
 
 
+def find_sendable(cmd):
+    """第一段能自动去工作机的测试 / 检查的原文；没有返回 None。"""
+    cwd = Path.cwd()
+
+    def leaf(word, rest, _assigns):
+        nonlocal cwd
+        if word == "cd":
+            cwd = cwd / os.path.expanduser(rest[0] if rest else "~")
+            return None
+        try:
+            worker_route.plan([word, *strip_redirects(rest)], cwd, anywhere=False)
+        except worker_route.StayHere:
+            return None
+        return " ".join([word, *rest])
+
+    return first_hit(cmd, leaf, keep_path=True)
+
+
+def report(kind, reading, segment):
+    label = " ".join(segment.split())
+    print(kind, reading, label if len(label) <= LABEL_MAX else label[:LABEL_MAX] + "…", sep="\t")
+
+
 def main():
-    readings = read_readings()
+    cmd, readings = sys.stdin.read(), read_readings()
     if memory_refusal(readings, min_free_pct()) is None:
+        segment = find_sendable(cmd)
+        cpu_full = cpu_full_reading() if segment else None      # 采样要半秒，没有可挪的就不采
+        if cpu_full:
+            report(CPU, cpu_full, segment)
         return
     is_critical = readings.pressure == PRESSURE_CRITICAL
-    hit = find_blocked(sys.stdin.read(), {SCRIPT, INLINE} if is_critical else {SCRIPT})
+    hit = find_blocked(cmd, {SCRIPT, INLINE} if is_critical else {SCRIPT})
     if hit:
-        kind, segment = hit
-        label = " ".join(segment.split())
-        print(kind, readings.describe(), label if len(label) <= LABEL_MAX else label[:LABEL_MAX] + "…", sep="\t")
+        report(hit[0], readings.describe(), hit[1])
 
 
 if __name__ == "__main__":

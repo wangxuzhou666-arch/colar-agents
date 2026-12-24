@@ -152,7 +152,11 @@ MUTANTS = [
     Mutant("没有数据的套接字也当要读", SLOT, "        return bool(select.select([sys.stdin], [], [], 0)[0])", "        return True", "没有数据的套接字"),
     Mutant("没有领先时间", SLOT, "            bid.wait_result(head_start) ", "            #", "本机不抢"),
     Mutant("默认不给领先时间", SLOT, 'knob("HEAVY_WORKER_HEAD_START", 30)', 'knob("HEAVY_WORKER_HEAD_START", 0)', "默认给工作机 30 秒"),
-    Mutant("放行口也给领先时间", SLOT, "head_start=0, wait_here", 'head_start=knob("HEAVY_WORKER_HEAD_START", 30), wait_here', "不给领先时间"),
+    Mutant("放行口总给领先时间", SLOT, " if cpu_full else 0\n", "\n", "不给领先时间"),
+    Mutant("CPU 满了也不让工作机先", SLOT, 'knob("HEAVY_WORKER_HEAD_START", 30) if cpu_full else 0', "0", "工作机还没答：本机先不起"),
+    Mutant("放行口不看 CPU", SLOT, "        cpu_full = cpu_full_reading()\n", "        cpu_full = None\n", "CPU 满时 admit 把能去的派去工作机"),
+    Mutant("CPU 没满也算满", SLOT, 'percent >= knob("HEAVY_CPU_FULL_PCT", 85)', "percent >= 0", "CPU 没到线"),
+    Mutant("要排队也不去问工作机", SLOT, "                raise NotNow\n", "                pass\n", "离上次放行不到间隔时"),
     Mutant("排队时不看工作机", SLOT, "    try:\n        while True:\n            job = bid.poll() if bid else None\n            if job:\n                return job\n"
            "            is_worker_waiting", "    try:\n        while True:\n            is_worker_waiting", "在排队时工作机接下了"),
     Mutant("放行口不看工作机", SLOT, "            job = bid.poll() if bid else None\n            if job:\n                return job\n            now = time.monotonic()\n"
@@ -165,7 +169,7 @@ MUTANTS = [
            "等满时撤回了"),
     Mutant("等满时那边刚好起来也不管", SLOT, "                if not job:\n                    raise", "                raise", "等满那一刻"),
     Mutant("放行后撤不回来也在本机跑", SLOT, "    if job:\n        return job\n    if reason", "    if reason", "放行那一刻"),
-    Mutant("内存正常也去问工作机", SLOT, "if is_tight else (None, \"\")", "", "内存正常时 admit"),
+    Mutant("都正常也去问工作机", SLOT, "        if not cpu_full:\n", "        if False:\n", "内存和 CPU 都正常时 admit"),
     Mutant("磁盘不够就不等工作机", SLOT, "if not (has_had_disk or is_worker_waiting):", "if not has_had_disk:", "磁盘不够：照样能去工作机"),
     Mutant("磁盘只看第一次", SLOT, "            readings = read_readings()      # 每轮", "            readings = read_readings() if last_report is None else readings      # 每轮",
            "后面的不会被它挡住"),

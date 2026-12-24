@@ -36,7 +36,11 @@
 
   工作机（同目录 worker_run.py）：能去的命令同时也去那边排，谁先轮到就在谁那里跑，日志和退出码照常从这里出来。
     · 哪些能去：公认的测试 / 检查自动去（判定在 worker_route.py），其余要加 --anywhere；--here、部署门、要读标准输入的只在本机。
-    · run 给工作机 HEAVY_WORKER_HEAD_START 秒领先时间，过了还没接下，本机有空就本机跑；admit 只在内存吃紧时才去问工作机。
+    · run 给工作机 HEAVY_WORKER_HEAD_START 秒领先时间，过了还没接下，本机有空就本机跑。
+    · admit 在本机能马上起、CPU 也没满时直接在本机起；要等（内存吃紧、前面有人在等放行、离上次放行不到间隔）就两边一起等；
+      CPU 满了也去问，同样给领先时间：这时本机一放行就能起，不让它先等等，工作机永远抢不到。
+      2026-12-24 只看内存时：Mac 的 CPU 占满、9 个测试在排队，工作机空着，没有一个去问它。
+    · CPU 满没满看内核计数的实测占用（cpu_full_reading），不看 load，理由同上。它只决定去不去问工作机，不拦本机起。
     · 在那边没过的和跳过的，由本机再跑一遍那几条（规则在 worker_bid.py）。连不上工作机时和没有它一样，只是在本机排。
 
 用法：
@@ -60,14 +64,15 @@
 旋钮（环境变量）：HEAVY_SLOT_DIR（默认 ~/.cache/heavy-slot）· HEAVY_QUEUE_TIMEOUT（--wait-max 的默认值，3600）·
   HEAVY_POLL（10）· HEAVY_REPORT（300，排队播报间隔）· HEAVY_MIN_FREE_PCT（20）· HEAVY_MEM_WAIT_MAX（1800）·
   HEAVY_MIN_DISK_GB（20）· HEAVY_ADMIT_WAIT_MAX（admit 的 --wait-max 默认值，90）· HEAVY_ADMIT_SETTLE（15，两次放行的最小间隔）·
-  HEAVY_WORKER_HEAD_START（30）· HEAVY_WORKER_RUN（worker_run.py 的路径，指到不存在的文件 = 不用工作机）·
-  HEAVY_SLOT_FAKE_FILE（测试注入：一行「压力等级 空闲百分比 swap已用GB 磁盘剩余GB」，每次读数重读，读不了的项当「读不到」，
+  HEAVY_CPU_FULL_PCT（85，所有核合起来忙到这个百分比算 CPU 满了）· HEAVY_WORKER_HEAD_START（30）· HEAVY_WORKER_RUN（worker_run.py 的路径，指到不存在的文件 = 不用工作机）·
+  HEAVY_SLOT_FAKE_FILE（测试注入：一行「压力等级 空闲百分比 swap已用GB 磁盘剩余GB CPU百分比」，每次读数重读，读不了的项当「读不到」，
   不回退真实读数；bash_pitfall_guard 规则 11 的粗筛也读它）。
 
 已知限制：
   · 持锁 fd 会被子进程继承：被包的任务拉起、又没收掉的常驻进程（dev server 等）会让槽一直占着。status 会列出还开着锁文件的进程。
   · 不做老化：一直有高优先级任务时，低优先级的会一直排着（夜间档本来就避开白天）。
-  · 只管走它的任务。手跑的 pytest -n / --cov 由 bash_pitfall_guard 规则 10 拦到这里，内存吃紧时的其他脚本由规则 11 拦到 admit；
+  · 只管走它的任务。手跑的 pytest -n / --cov 由 bash_pitfall_guard 规则 10 拦到这里，内存吃紧时的其他脚本、CPU 满时能去工作机的
+    测试和检查由规则 11 拦到 admit；
     不过 Claude hook 的会话（Codex 等）靠各仓脚本自己接槽（织锦 clean_check_all / check_all / coverage_snapshot）。
   · admit 放行之后就不管了：放行后过了 HEAVY_ADMIT_SETTLE 才涨起来的任务，下一个等待者看不见它；涨爆由 mem_watchdog 兜底。
   · 等满的等待者也要守间隔，所以同时等满的 N 个里最后一个实际会等到 --wait-max + N × HEAVY_ADMIT_SETTLE。
@@ -76,6 +81,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import datetime
 import fcntl
 import json
@@ -102,10 +108,15 @@ PRESSURE_NORMAL = 1
 PRESSURE_CRITICAL = 4
 DEFAULT_FAIL_EXIT = 75
 PROBE_TIMEOUT_SEC = 5
+CPU_SAMPLE_SEC = 0.5
 
 
 class SlotError(Exception):
     """没拿到槽、也不该拿：消息给人看，退出码走 --fail-exit。"""
+
+
+class NotNow(Exception):
+    """这一刻起不了，要等。"""
 
 
 def knob(name: str, default: float) -> float:
@@ -184,6 +195,41 @@ def read_readings() -> Readings:
     return Readings(_number(_sysctl("kern.memorystatus_vm_pressure_level"), int),
                     _number(_sysctl("kern.memorystatus_level"), float),
                     parse_swapusage(_sysctl("vm.swapusage") or ""), disk)
+
+
+def cpu_ticks() -> Optional[tuple[int, int]]:
+    """开机以来所有核的 (忙, 总) 计数；读不到返回 None。macOS 没有对应的 sysctl，直接问内核。"""
+    host_cpu_load_info, states = 3, 4       # 依次是 user / system / idle / nice
+    ticks, count = (ctypes.c_uint32 * states)(), ctypes.c_uint32(states)
+    try:
+        libc = ctypes.CDLL(None)
+        failed = libc.host_statistics(libc.mach_host_self(), host_cpu_load_info, ctypes.byref(ticks), ctypes.byref(count))
+    except (OSError, AttributeError):
+        return None
+    return None if failed else (sum(ticks) - ticks[2], sum(ticks))
+
+
+def read_cpu_pct() -> Optional[float]:
+    """这 CPU_SAMPLE_SEC 秒里所有核合起来忙了百分之几。"""
+    fake = os.environ.get(FAKE_ENV)
+    if fake is not None:
+        try:
+            fields = Path(fake).read_text(encoding="utf-8").split()
+        except OSError:
+            fields = []
+        return _number(fields[4], float) if len(fields) > 4 else None
+    before = cpu_ticks()
+    time.sleep(CPU_SAMPLE_SEC)
+    after = cpu_ticks()
+    if before is None or after is None or after[1] <= before[1]:        # 32 位计数绕回去的那一次也当读不到
+        return None
+    return 100 * (after[0] - before[0]) / (after[1] - before[1])
+
+
+def cpu_full_reading() -> Optional[str]:
+    """CPU 满了返回读数（给人看），没满或读不到返回 None。"""
+    percent = read_cpu_pct()
+    return f"CPU {percent:.0f}%" if percent is not None and percent >= knob("HEAVY_CPU_FULL_PCT", 85) else None
 
 
 def min_free_pct() -> float:
@@ -360,8 +406,9 @@ def seconds_until_settled(last_admission: dict, settle: float) -> float:
 
 
 def wait_for_admission(*, label: str, wait_max: float, command: list[str], hint: str = "",
-                       bid: Optional[worker_bid.Bid] = None) -> Optional[str]:
-    """等到可以起为止：返回 None，已记下放行时刻，不留任何锁。工作机先接下了：返回那边的任务号。等满仍危急抛 SlotError。"""
+                       bid: Optional[worker_bid.Bid] = None, only_now: bool = False) -> Optional[str]:
+    """等到可以起为止：返回 None，已记下放行时刻，不留任何锁。工作机先接下了：返回那边的任务号。等满仍危急抛 SlotError。
+    only_now：不等，这一刻起不了就抛 NotNow。"""
     directory = slot_dir()
     record_path = directory / "admit.json"
     poll = knob("HEAVY_POLL", 10) or 0.1
@@ -397,6 +444,8 @@ def wait_for_admission(*, label: str, wait_max: float, command: list[str], hint:
                     break
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 wait_on = reason or f"刚放行过一个，还差 {settle_left:.0f}s 满 {settle:.0f}s 间隔"
+            if only_now:
+                raise NotNow
             if last_report is None or now - last_report >= report_every:
                 print(f"heavy-slot: [{label}] 等放行 {waited:.0f}s，{wait_on}{hint if last_report is None else ''}", file=sys.stderr)
                 last_report = now
@@ -529,8 +578,16 @@ def cmd_admit(args) -> int:
     command = wrapped_command(args)
     if not os.environ.get(HELD_ENV):
         label = args.label or Path(command[0]).name
-        is_tight = memory_refusal(read_readings(), min_free_pct()) is not None
-        route, hint = plan_for_worker(args, command) if is_tight else (None, "")    # 内存正常就直接在本机起，不去麻烦工作机
+        cpu_full = cpu_full_reading()
+        if not cpu_full:
+            # 先排上队再看能不能起：几条同时进来时，只看一眼「前面有没有人」会全都以为没人，然后在本机排成一串
+            with contextlib.suppress(NotNow):
+                wait_for_admission(label=label, wait_max=args.wait_max, command=command, only_now=True)
+                return exec_command(command)
+        route, hint = plan_for_worker(args, command)
+        head_start = knob("HEAVY_WORKER_HEAD_START", 30) if cpu_full else 0
+        if route and head_start:
+            print(f"heavy-slot: [{label}] 本机 {cpu_full}，先问工作机，{head_start:.0f}s 内没接下就两边一起等", file=sys.stderr)
 
         def wait_here(bid: Optional[worker_bid.Bid] = None) -> Optional[str]:
             return wait_for_admission(label=label, wait_max=args.wait_max, command=command, hint=hint, bid=bid)
@@ -538,7 +595,7 @@ def cmd_admit(args) -> int:
         if route is None:
             wait_here()
         else:
-            exit_code = run_on_either(route, label=label, wait_max=args.wait_max, head_start=0, wait_here=wait_here)
+            exit_code = run_on_either(route, label=label, wait_max=args.wait_max, head_start=head_start, wait_here=wait_here)
             if exit_code is not None:
                 return exit_code
     return exec_command(command)

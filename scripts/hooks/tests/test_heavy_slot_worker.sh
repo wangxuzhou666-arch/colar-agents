@@ -35,7 +35,7 @@ expect() {  # expect <标签> <条件命令…>
   if "$@"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $label"; fi
 }
 replace_file() { cat > "$1.new" && mv "$1.new" "$1"; }
-readings() { echo "$1" | replace_file "$T/fake"; }        # 压力等级 空闲% swap已用GB 磁盘剩余GB
+readings() { echo "$1" | replace_file "$T/fake"; }        # 压力等级 空闲% swap已用GB 磁盘剩余GB [CPU%]
 wait_file() {
   local i
   for i in $(seq $((LIMIT * 10))); do [ -e "$1" ] && return 0; sleep 0.1; done
@@ -528,7 +528,7 @@ expect "标准输入接了管道、又要等：说清为什么没去、怎么能
 HEAVY_SLOT_HELD=x stays_here "已经在槽里的直接跑" slot run -- "$T/bin/pytest" a
 HEAVY_WORKER_RUN=/nonexistent stays_here "没有 worker_run.py 时在本机跑" slot run -- "$T/bin/pytest" a
 expect "没有 worker_run.py 时和以前一样，不多话（$(cat "$S/err")）" [ ! -s "$S/err" ]
-stays_here "内存正常时 admit 不去麻烦工作机" deaf slot admit -- "$T/bin/pytest" a
+stays_here "内存和 CPU 都正常时 admit 不去麻烦工作机" deaf slot admit -- "$T/bin/pytest" a
 MYSQL_PWD=zzz stays_here "环境里有认不出的变量：只在本机" slot run -- "$T/bin/pytest" a
 GIT_DIR="$T/repo" stays_here "在 git 钩子里：只在本机" slot run -- "$T/bin/pytest" a
 stays_here "命令里写着密钥：说了 --anywhere 也只在本机" slot run --anywhere -- env API_KEY=zzz "$T/bin/pytest" a
@@ -570,6 +570,37 @@ readings "1 50 2 100"
 expect "放行那一刻那边刚好已经起来：让给那边，退出码是那边的" ends_with tight2 5
 expect "放行那一刻那边刚好已经起来：不在两边各跑一遍" [ "$(runs)" = 0:1 ]
 wait
+# CPU 满、内存正常：本机随时能起，所以要先让一让，不然工作机永远抢不到
+fresh; readings "1 50 2 100 97"; worker_takes 0
+slot admit -- "$T/bin/pytest" a; rc=$?
+expect "CPU 满时 admit 把能去的派去工作机（rc=${rc}）" [ "$rc:$(runs)" = 0:0:1 ]
+expect "CPU 满时说清为什么先问工作机" has_text "$S/err" "本机 CPU 97%，先问工作机"
+fresh; readings "1 50 2 100 97"
+background full heavy admit -- "$T/bin/pytest" a
+expect "CPU 满时 admit 去问了工作机" reaches full is_asked
+expect "CPU 满、工作机还没答：本机先不起" [ "$(local_runs)" = 0 ]
+worker_says 75
+expect "CPU 满、工作机不行：本机照常跑" ends_with full 0
+expect "CPU 满、工作机不行：只在本机跑了一遍" [ "$(runs)" = 1:1 ]
+wait
+fresh; readings "1 50 2 100 97"; export HEAVY_WORKER_HEAD_START=0
+background full0 heavy admit -- "$T/bin/pytest" a
+expect "CPU 满、领先时间过了工作机还没接：本机跑" ends_with full0 0
+expect "CPU 满、领先时间过了：只在本机跑了一遍" [ "$(local_runs)" = 1 ]
+wait
+fresh; readings "1 50 2 100 84"; worker_takes 0
+deaf slot admit -- "$T/bin/pytest" a
+expect "CPU 没到线：在本机跑" [ "$(runs)" = 1:0 ]
+fresh; readings "1 50 2 100 97"; worker_takes 0
+slot admit -- "${unknown[@]}"; rc=$?
+expect "CPU 满、命令认不出来：在本机跑，不等（rc=${rc}）" [ "$rc:$(runs)" = 9:1:0 ]
+# 都正常，但要排队等放行：两边一起等
+fresh; export HEAVY_ADMIT_SETTLE=$FOREVER
+slot admit -- true
+worker_takes 0
+slot admit -- "$T/bin/pytest" a; rc=$?
+expect "离上次放行不到间隔时 admit 去问工作机（rc=${rc}）" [ "$rc:$(runs)" = 0:0:1 ]
+export HEAVY_ADMIT_SETTLE=0; rm -f "$HEAVY_SLOT_DIR/admit.json"
 fresh; readings "1 50 2 5"; export HEAVY_WORKER_HEAD_START=0
 background short heavy run -- "$T/bin/pytest" a
 expect "本机磁盘不够、工作机还没接：说清在等什么" says short "磁盘不够，只等工作机"
