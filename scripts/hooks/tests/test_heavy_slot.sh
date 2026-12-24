@@ -4,7 +4,8 @@
 # 跑法：bash scripts/hooks/tests/test_heavy_slot.sh
 # 变异验证：SLOT=<改坏的副本> bash 本脚本 → 对应用例必须转红。已验的变异：
 #   出队顺序改成按入队时间（不看优先级）→「部署门插队」红；live_tickets 不删死票 →「死票」红；
-#   memory_refusal 恒返回 None →「内存压力」「空闲内存」各条红；run 不 set_inheritable（exec 时锁 fd 被关掉）→「A 占槽时 B 超时」红；
+#   memory_refusal 恒返回 None →「内存压力」「空闲内存」「危急级」里不放行的各条红；它的压力判据只认 2 →「危急级」里不放行的各条红；
+#   run 等满内存上限后遇危急也不放行 →「危急级：run 等满」两条红；run 不 set_inheritable（exec 时锁 fd 被关掉）→「A 占槽时 B 超时」红；
 #   admit 的锁 fd 改成可继承且 exec 前不关 →「第一个还在跑时后来的就能放行」红；seconds_until_settled 恒返回 0 → 各条「隔开」红；
 #   去掉 ahead == 0 →「先来的先放行」红；去掉危急分支 →「危急级等满不放行」红；去掉 has_expired 的插队 →「等满的不必排到最前」红；
 #   cmd_admit 不看 HEAVY_SLOT_HELD →「已在槽内」红；admit 的默认等待上限 / 默认间隔改成别的数 →「默认值」两条红；
@@ -144,6 +145,14 @@ expect "内存压力：没等满就排队超时（rc=${rc}）" [ "$rc" = 75 ]
 expect "内存压力：超时原因是内存（${err}）" grep -q "内存压力等级 2" <<< "$err"
 got=$(status_json 's["memory_refusal"]')
 expect "status --json 说明内存为什么不放行（${got}）" grep -q "内存压力等级 2" <<< "$got"
+# 危急级的读数都把空闲给足，只剩压力判据能拦：空闲也不足的话，压力判据坏了会被空闲判据顺手拦下
+readings "4 50 7 100"
+HEAVY_MEM_WAIT_MAX=3600 slot run --wait-max 0.5 -- touch "$T/run_critical" 2>/dev/null; rc=$?
+expect "危急级：run 没等满就排队超时，退 75（rc=${rc}）" [ "$rc" = 75 ]
+expect "危急级：run 没等满时没有起命令" [ ! -e "$T/run_critical" ]
+HEAVY_MEM_WAIT_MAX=0.3 slot run --wait-max 5 -- touch "$T/run_critical" 2>/dev/null; rc=$?
+expect "危急级：run 等满内存上限照常放行，和 admit 不同（rc=${rc}）" [ "$rc" = 0 ]
+expect "危急级：run 等满后真的起了命令" [ -e "$T/run_critical" ]
 readings "1 10 2 100"
 err=$(HEAVY_MEM_WAIT_MAX=3600 slot run --wait-max 0.5 -- true 2>&1); rc=$?
 expect "空闲内存不足时不放行（rc=${rc}）" [ "$rc" = 75 ]
@@ -253,7 +262,7 @@ expect "没隔开之前不放" is_running late
 stamp_record 0
 expect "间隔满了等满的就放行" ends_with late 0
 
-readings "4 5 7 100"
+readings "4 50 7 100"
 err=$(slot admit --wait-max 0.4 -- touch "$T/critical" 2>&1); rc=$?
 expect "危急级等满不放行，退 75（rc=${rc}）" [ "$rc" = 75 ]
 expect "危急级不放行说明原因（${err}）" grep -q "内存压力等级 4.*不放行" <<< "$err"

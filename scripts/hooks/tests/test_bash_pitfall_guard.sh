@@ -374,11 +374,20 @@ expect_deny  "R10 /usr/bin/time 包着"           "/usr/bin/time -l pytest -n 4"
 
 # ---- 规则 11：内存吃紧时，没走放行口就起新的脚本 / 测试 / 容器 ----
 # 读数全部走 HEAVY_SLOT_FAKE_FILE 注入（压力 空闲% swap 磁盘），不看本机真实内存；mem 换读数，本节末尾换回正常。
-# 变异清单（每条都已验证会转红）：memory_refusal 或 guard 粗筛的压力判据反向 → 「正常时放行」「粗筛口径」红；
-# heavy_slot 的默认阈值改成 25 而 guard 没跟着改 → 「粗筛口径」红；
-# 内联类返回 SCRIPT → 「警告级放行内联」红；NEVER_GATED 清空 → 白名单与已走槽两组红；只拦脚本类的开关去掉（危急级也只拦
-# SCRIPT）→ 「危急级拦内联」红；resolve 恒返回原词 → $PY 事故原句红；guard 去掉粗筛 → 「正常时不起判定器」红；
-# heavy_slot 的 HEAVY_ADMIT_WAIT_MAX 默认值改了而提示没跟着改 → 「警告级提示说清最多等多久」红。
+# 变异清单（每条都已验证会转红）：
+#   memory_refusal 或 guard 粗筛的压力判据反向，只改一层 → 压力不正常而空闲充足的拦截各条、「粗筛口径」红。读数正常的放行用例
+#     不红（只有粗筛反向时「正常时不起判定器」红）：两层都说吃紧才会拦，没改的那层遮住了错误；两层同时反向，各规则里要起脚本的
+#     放行用例才跟着红；
+#   memory_refusal 的压力判据只认 2 → 只有「危急但空闲充足」两条红；
+#   heavy_slot 的默认阈值改成 25 而 guard 没跟着改 → 「粗筛口径」红；
+#   内联类返回 SCRIPT → 「警告级放行内联」红；NEVER_GATED 清空 → 白名单与已走槽两组红；
+#   只拦脚本类的开关去掉（危急级也只拦 SCRIPT）→ 「危急级拦内联」红；resolve 恒返回原词 → $PY 事故原句红；
+#   重定向不剥离 → 放行内联的两组里带 < 的两条红；
+#   shell_segments 的 RUNNERS 去掉 wt → 脚本类用例表里 wt run 那条红（规则 10 的「wt run」也红）；
+#   guard 去掉粗筛 → 「正常时不起判定器」红；
+#   危急级提示的条件恒假 → 「危急级提示」「内联被拦时指向 Edit / Write」红；只去掉看种类的那半 → 「两次读数之间升到危急」红；
+#     只去掉看压力的那半 → 「危急级提示」两条红；
+#   heavy_slot 的 HEAVY_ADMIT_WAIT_MAX 默认值改了而提示没跟着改 → 「警告级提示说清最多等多久」红。
 WARN="2 50 3 100" LOW_FREE="1 19 3 100" CRITICAL="4 8 7 100"
 SLOT_PY='python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py'
 # 每行：该被点名的那一段 ⇥ 整条命令。前七条是两次整机压垮的原文形态
@@ -494,6 +503,14 @@ expect_mem allow "$LOW_FREE"   "$mem_inline_cases"
 expect_mem deny  "$CRITICAL"   "$mem_script_cases"
 expect_mem deny  "$CRITICAL"   "$mem_inline_cases"
 expect_mem allow "$CRITICAL"   "$mem_never_cases"
+# 空闲给足，只剩压力判据能拦：$CRITICAL 的空闲只有 8%，压力判据坏了会被空闲判据顺手拦下。期望值写死，不像后面「粗筛口径」那组
+# 由 memory_refusal 现算——函数自己错了，那组两边一起错
+mem "4 50 7 100"
+expect_deny  "R11 危急但空闲充足：拦脚本类"         "python3 x.py"      "先别直接起：python3 x.py"
+expect_deny  "R11 危急但空闲充足：拦内联类"         "python3 -c 'print(1)'" "先别直接起：python3 -c"
+mem "2 50 7 100"
+expect_deny  "R11 警告且空闲充足：拦脚本类"         "python3 x.py"      "先别直接起：python3 x.py"
+expect_allow "R11 警告且空闲充足：放行内联类"       "python3 -c 'print(1)'"
 
 mem "1 50 2 100"
 expect_allow "R11 here-string 之后换行，内存正常"   $'cat <<< x\npython3 mut2.py'
@@ -552,6 +569,9 @@ expect_allow "R11 正常时不起判定器"                 "python3 x.py"
 if [ -e "$BARE_DIR/spy/started" ]; then fail=$((fail + 1)); echo "FAIL R11 内存正常时起了判定器"; else pass=$((pass + 1)); fi
 mem "$WARN"
 expect_deny  "R11 替身在吃紧时确实会被调到"         "python3 x.py"      "替身"
+# 粗筛读到警告、判定器却报 inline，说明两次读数之间压力升到了危急：提示要跟判定器走。用替身固定住这个先后
+printf 'print("inline", "替身读数", "替身", sep="\\t")\n' > "$SPY_DIR/mem_gate_check.py"
+expect_deny  "R11 两次读数之间升到危急，按危急级提示" "python3 -c 1"     "危急级：admit 等满也不会放行"
 rm "$SPY_DIR/mem_gate_check.py"
 expect_allow "R11 判定器缺失就放行"                 "python3 x.py"
 GUARD=$REAL_GUARD

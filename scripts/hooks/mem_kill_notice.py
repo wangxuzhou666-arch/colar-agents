@@ -34,7 +34,7 @@ def own_claude():
 
 
 def take_unseen(kills_path, cursor_path):
-    """读出没看过的击杀，并把游标推到末尾。整段持锁：同一个 agent 并行的几条 Bash 会同时跑到这里。"""
+    """返回（以前看过的那部分原文，没看过的击杀），并把游标推到末尾。整段持锁：同一个 agent 并行的几条 Bash 会同时跑到这里。"""
     cursor_path.parent.mkdir(exist_ok=True)
     read_at = time.time()
     with open(cursor_path, "a+", encoding="utf-8") as cursor:
@@ -48,13 +48,24 @@ def take_unseen(kills_path, cursor_path):
         cursor.write(str(len(complete)))
     os.utime(cursor_path, (read_at - CURSOR_BACKDATE_SEC,) * 2)
     kills = mem_watchdog.read_kills(complete[offset:])
-    if seen_bytes:
-        return kills
-    return [kill for kill in kills
-            if read_at - datetime.datetime.fromisoformat(kill["time"]).timestamp() <= FIRST_CALL_WINDOW_SEC]
+    if not seen_bytes:
+        kills = [kill for kill in kills
+                 if read_at - datetime.datetime.fromisoformat(kill["time"]).timestamp() <= FIRST_CALL_WINDOW_SEC]
+    return complete[:offset], kills
+
+
+def reported_then_aborted(seen_raw, unseen):
+    """上次报成「杀掉了」、现在又补了一条放弃记录的那些击杀的 id。两条一起读到的，read_kills 已经并成一条，不会走到这里。"""
+    if not any(kill["aborted"] for kill in unseen):     # 绝大多数时候没有，不必把看过的全部重读一遍
+        return set()
+    reported = {kill.get("id") for kill in mem_watchdog.read_kills(seen_raw) if is_real(kill)}
+    return {kill["id"] for kill in unseen if kill["aborted"] and "id" in kill} & reported     # 旧版本写的没有 id，对不上号
 
 
 def describe(kill):
+    if kill["aborted"]:
+        return (f"[mem-watchdog::hook-only] 更正：之前报过内存看门狗杀掉了 pid {kill['pid']}，其实没有杀成，它可能还活着"
+                f"（{kill['aborted']}；{kill['time']}）。命令：{kill['command']}。别按「已经被杀」处理。")
     launched_by = kill["ancestors"][-1]["command"] if kill["ancestors"] else ""
     origin = f"；拉起它的命令：{launched_by}" if launched_by else ""
     return (f"[mem-watchdog::hook-only] 内存看门狗杀掉了本会话名下的进程 pid {kill['pid']}，它占了 {kill['footprint_gb']}G"
@@ -68,11 +79,13 @@ def is_real(kill):
 
 def main():
     state_dir, recipient, event = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-    unseen = take_unseen(state_dir / "kills.jsonl", state_dir / "seen" / recipient)
-    if not any(is_real(kill) for kill in unseen):
+    seen_raw, unseen = take_unseen(state_dir / "kills.jsonl", state_dir / "seen" / recipient)
+    retracted_ids = reported_then_aborted(seen_raw, unseen)
+    news = [kill for kill in unseen if is_real(kill) or kill.get("id") in retracted_ids]
+    if not news:
         return
     claude = own_claude()
-    mine = [kill for kill in unseen if is_real(kill) and (kill["claude_pid"], kill["claude_started"]) == claude]
+    mine = [kill for kill in news if (kill["claude_pid"], kill["claude_started"]) == claude]
     if not mine:
         return
     lines = [describe(kill) for kill in mine[-MAX_LISTED:]]
