@@ -561,6 +561,14 @@ print("py.test", "npx vitest run", "npx tsc --noEmit", "node --test", "npx tsx -
 expect_allow "R11 CPU 满：只能在本机跑的测试照常"   "pytest --lf"
 expect_allow "R11 CPU 满：已经走放行口的照常"       "python3 $SLOT_PY admit --label a -- pytest -q tests"
 expect_allow "R11 CPU 满：只是提到"                 "grep pytest a.md"
+expect_allow "R11 CPU 满：只问版本"                 "pytest --version"
+expect_allow "R11 CPU 满：只看帮助"                 "ruff check -h"
+expect_allow "R11 CPU 满：沙箱里的留在本机"         "sandbox-exec -f p.sb pytest -q tests"
+expect_allow "R11 CPU 满：带着认不出的变量"         "DATABASE_URL=x pytest -q tests"
+expect_deny  "R11 CPU 满：带着认得的变量照拦"       "PYTHONPATH=. CI=1 pytest -q tests"  "先别直接起：pytest -q tests"
+export HEAVY_WORKER_RUN=/nonexistent
+expect_allow "R11 CPU 满：没有工作机就不拦"         "pytest -q tests"
+unset HEAVY_WORKER_RUN
 mem "2 50 2 100 97"
 expect_deny  "R11 CPU 满、内存也吃紧：按内存的规矩" "python3 x.py"      "本机内存吃紧"
 mem "1 50 2 100 84"

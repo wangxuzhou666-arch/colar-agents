@@ -39,7 +39,7 @@
     · run 给工作机 HEAVY_WORKER_HEAD_START 秒领先时间，过了还没接下，本机有空就本机跑。
     · admit 在本机能马上起、CPU 也没满时直接在本机起；要等（内存吃紧、前面有人在等放行、离上次放行不到间隔）就两边一起等；
       CPU 满了也去问，同样给领先时间：这时本机一放行就能起，不让它先等等，工作机永远抢不到。
-      2026-12-24 只看内存时：Mac 的 CPU 占满、9 个测试在排队，工作机空着，没有一个去问它。
+      只看内存不够：内存正常、CPU 占满时，排队的测试没有一个会去问工作机。
     · CPU 满没满看内核计数的实测占用（cpu_full_reading），不看 load，理由同上。它只决定去不去问工作机，不拦本机起。
     · 在那边没过的和跳过的，由本机再跑一遍那几条（规则在 worker_bid.py）。连不上工作机时和没有它一样，只是在本机排。
 
@@ -478,6 +478,10 @@ def has_piped_stdin() -> bool:
     return stat.S_ISFIFO(mode) or stat.S_ISREG(mode)
 
 
+def worker_head_start() -> float:
+    return knob("HEAVY_WORKER_HEAD_START", 30)
+
+
 def plan_for_worker(args, command: list[str]) -> tuple[Optional[worker_route.Route], str]:
     """(去工作机的话在那边怎么跑, 去不了时给调用方的提示)。只能在本机跑时第一项是 None。"""
     if args.here or not worker_bid.WORKER_RUN.is_file() or getattr(args, "priority", None) == "deploy":
@@ -565,7 +569,7 @@ def cmd_run(args) -> int:
         if route is None:
             wait_here()
         else:
-            exit_code = run_on_either(route, label=label, wait_max=args.wait_max, head_start=knob("HEAVY_WORKER_HEAD_START", 30),
+            exit_code = run_on_either(route, label=label, wait_max=args.wait_max, head_start=worker_head_start(),
                                       wait_here=wait_here)
             if exit_code is not None:
                 return exit_code
@@ -585,7 +589,7 @@ def cmd_admit(args) -> int:
                 wait_for_admission(label=label, wait_max=args.wait_max, command=command, only_now=True)
                 return exec_command(command)
         route, hint = plan_for_worker(args, command)
-        head_start = knob("HEAVY_WORKER_HEAD_START", 30) if cpu_full else 0
+        head_start = worker_head_start() if cpu_full else 0
         if route and head_start:
             print(f"heavy-slot: [{label}] 本机 {cpu_full}，先问工作机，{head_start:.0f}s 内没接下就两边一起等", file=sys.stderr)
 

@@ -212,29 +212,25 @@ fi
 # 准入判据的例外同规则 8：后果是整机重启、所有会话的进行中工作一起丢，踩一次就够。
 # 吃紧 = heavy_slot.py 的内存闸不放行：压力等级不是 1，或空闲百分比 < HEAVY_MIN_FREE_PCT（默认 20）。
 # 拦：压力 2 或空闲不足 → 只拦脚本类（会起一个执行任意代码的新进程）；压力 4 → 连 python -c / heredoc 这类内联也拦。清单见判定器头注。
-# CPU 满（所有核合起来 ≥ HEAVY_CPU_FULL_PCT，默认 85）而内存正常 → 只拦能自动去工作机的测试和检查。2026-12-24 只看内存时，
-#   Mac 的 CPU 占满、load 是核数的三倍，工作机空着。
+# CPU 满（所有核合起来 ≥ HEAVY_CPU_FULL_PCT，默认 85）而内存正常 → 只拦能自动去工作机的测试和检查，
+#   不拦的话它们直接在本机起，工作机空着也没人去问。
 # 不拦：两样都正常 · 已经走 heavy_slot.py run / admit 的 · 用 worker_run.py 派到工作机的 · 塔台 todo.mjs · 只是提到。
 # 不设 ALLOW 前缀：放行路径就是 admit，它不占重任务槽，没到危急时只错峰、约 90 秒内放行（数字以 heavy_slot.py 的默认值为准）。
-# 下面只是粗筛，让两样都正常时不起 python。CPU 粗筛用 1 分钟 load ≥ 核数：读它不花时间，实测占用要采样半秒，留给判定器；
-#   刚满的头一分钟会漏过去。内存那半它只许比 memory_refusal 宽、不许比它严，所以读不到 / 不是整数都交给判定器定。
+# 下面只是粗筛，让绝大多数命令不起 python。CPU 那半只看命令里有没有测试 / 检查工具的名字，满没满由判定器采样半秒实测；
+#   不看 load：它是一分钟平均，刚满时还没涨上来，而且 85% 忙时 load 还不到核数。
+#   内存那半只许比 memory_refusal 宽、不许比它严，所以读不到 / 不是整数都交给判定器定。
 # 判定在同目录 mem_gate_check.py（切词同规则 8 / 9 / 10，内存判据 import ../heavy_slot.py）；判定器缺失或异常一律放行。
 if [ -z "$suggest" ]; then
   if [ -n "${HEAVY_SLOT_FAKE_FILE:-}" ]; then
-    read -r mem_pressure mem_free _ _ cpu_load 2>/dev/null < "$HEAVY_SLOT_FAKE_FILE"
-    cpu_cores=1     # 假读数的第五项是 CPU 百分比：给了就交给判定器
+    read -r mem_pressure mem_free _ 2>/dev/null < "$HEAVY_SLOT_FAKE_FILE"
   else
-    { read -r mem_pressure; read -r mem_free; read -r cpu_cores; read -r _ cpu_load _; } \
-      < <(sysctl -n kern.memorystatus_vm_pressure_level kern.memorystatus_level hw.logicalcpu vm.loadavg 2>/dev/null)
+    { read -r mem_pressure; read -r mem_free; } \
+      < <(sysctl -n kern.memorystatus_vm_pressure_level kern.memorystatus_level 2>/dev/null)
   fi
-  # CPU 满时能拦的只有测试和检查，命令里连它们的名字都没有就不必起判定器。名单只许比 worker_route 认的宽
-  cpu_suspect=""
-  if [ "${cpu_load%%[.,]*}" -ge "$cpu_cores" ] 2>/dev/null \
-     && printf '%s' "$cmd" | grep -qE 'pytest|py\.test|unittest|jest|vitest|eslint|mypy|pyright|ruff|tsc|--test|npm|yarn'; then
-    cpu_suspect=1
-  fi
-  if [ -z "$cpu_suspect" ] && [ "$mem_pressure" = 1 ] && [ "$mem_free" -ge "${HEAVY_MIN_FREE_PCT:-20}" ] 2>/dev/null; then
-    : # 两样都正常
+  # 名单只许比 worker_route 认的宽
+  check_tools='pytest|py\.test|unittest|jest|vitest|eslint|mypy|pyright|ruff|tsc|--test|npm|yarn'
+  if ! [[ $cmd =~ $check_tools ]] && [ "$mem_pressure" = 1 ] && [ "$mem_free" -ge "${HEAVY_MIN_FREE_PCT:-20}" ] 2>/dev/null; then
+    : # 内存正常，也没有能去工作机的测试 / 检查
   else
     mem_checker="$(dirname "${BASH_SOURCE[0]}")/mem_gate_check.py"
     if [ -f "$mem_checker" ]; then
