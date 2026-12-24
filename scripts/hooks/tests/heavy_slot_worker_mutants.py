@@ -153,7 +153,7 @@ MUTANTS = [
     Mutant("没有领先时间", SLOT, "            bid.wait_result(head_start) ", "            #", "本机不抢"),
     Mutant("默认不给领先时间", SLOT, 'knob("HEAVY_WORKER_HEAD_START", 30)', 'knob("HEAVY_WORKER_HEAD_START", 0)', "默认给工作机 30 秒"),
     Mutant("放行口总给领先时间", SLOT, " if cpu_full else 0\n", "\n", "不给领先时间"),
-    Mutant("CPU 满了也不让工作机先", SLOT, 'knob("HEAVY_WORKER_HEAD_START", 30) if cpu_full else 0', "0", "工作机还没答：本机先不起"),
+    Mutant("CPU 满了也不让工作机先", SLOT, 'worker_head_start() if cpu_full else 0', "0", "工作机还没答：本机先不起"),
     Mutant("放行口不看 CPU", SLOT, "        cpu_full = cpu_full_reading()\n", "        cpu_full = None\n", "CPU 满时 admit 把能去的派去工作机"),
     Mutant("CPU 没满也算满", SLOT, 'percent >= knob("HEAVY_CPU_FULL_PCT", 85)', "percent >= 0", "CPU 没到线"),
     Mutant("要排队也不去问工作机", SLOT, "                raise NotNow\n", "                pass\n", "离上次放行不到间隔时"),
