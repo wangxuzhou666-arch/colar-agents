@@ -548,6 +548,14 @@ expect_deny  "R11 CPU 满：提示给出能直接套用的改法" "pytest -q tes
 expect_deny  "R11 CPU 满：小测试怎么留在本机"       "pytest -q tests"   "加 --here"
 expect_deny  "R11 CPU 满：cd 之后、带重定向的也认"  "cd / && python3 -m pytest -q tests 2>&1 | tail -5"  "先别直接起：python3 -m pytest -q tests"
 expect_allow "R11 CPU 满：别的脚本照常"             "python3 x.py"
+# guard 里的名字粗筛不许比 worker_route 认的窄：它认的工具逐个来一遍
+while read -r tool; do
+  expect_deny "R11 CPU 满：粗筛认得 ${tool%% *}"    "$tool"            "能去工作机跑，先别直接起：$tool"
+done < <(python3 -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import worker_route as route
+print(*sorted(route.CHECK_TOOLS), *(f"python3 -m {name}" for name in sorted(route.CHECK_MODULES)), sep="\n")
+print("py.test", "npx vitest run", "npx tsc --noEmit", "node --test", "npx tsx --test a.ts", "ruff check .", sep="\n")' "$(dirname "$GUARD")/..")
 expect_allow "R11 CPU 满：只能在本机跑的测试照常"   "pytest --lf"
 expect_allow "R11 CPU 满：已经走放行口的照常"       "python3 $SLOT_PY admit --label a -- pytest -q tests"
 expect_allow "R11 CPU 满：只是提到"                 "grep pytest a.md"

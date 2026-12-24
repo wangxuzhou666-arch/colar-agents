@@ -227,7 +227,13 @@ if [ -z "$suggest" ]; then
     { read -r mem_pressure; read -r mem_free; read -r cpu_cores; read -r _ cpu_load _; } \
       < <(sysctl -n kern.memorystatus_vm_pressure_level kern.memorystatus_level hw.logicalcpu vm.loadavg 2>/dev/null)
   fi
-  if ! [ "${cpu_load%%[.,]*}" -ge "$cpu_cores" ] 2>/dev/null && [ "$mem_pressure" = 1 ] && [ "$mem_free" -ge "${HEAVY_MIN_FREE_PCT:-20}" ] 2>/dev/null; then
+  # CPU 满时能拦的只有测试和检查，命令里连它们的名字都没有就不必起判定器。名单只许比 worker_route 认的宽
+  cpu_suspect=""
+  if [ "${cpu_load%%[.,]*}" -ge "$cpu_cores" ] 2>/dev/null \
+     && printf '%s' "$cmd" | grep -qE 'pytest|py\.test|unittest|jest|vitest|eslint|mypy|pyright|ruff|tsc|--test|npm|yarn'; then
+    cpu_suspect=1
+  fi
+  if [ -z "$cpu_suspect" ] && [ "$mem_pressure" = 1 ] && [ "$mem_free" -ge "${HEAVY_MIN_FREE_PCT:-20}" ] 2>/dev/null; then
     : # 两样都正常
   else
     mem_checker="$(dirname "${BASH_SOURCE[0]}")/mem_gate_check.py"
