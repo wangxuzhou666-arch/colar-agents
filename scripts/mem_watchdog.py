@@ -29,8 +29,9 @@
 
 什么时候杀：
   R1 单进程 footprint 超过 MEM_WATCHDOG_CAP_GB → 杀它。
-  R2 压力等级为 4（危急）→ 杀集合里最大的一个，前提是不小于 MEM_WATCHDOG_CRIT_FLOOR_GB；任何一次击杀后冷却
-     MEM_WATCHDOG_COOLDOWN 秒再考虑下一个（内存释放要时间，不等会连着错杀）。等级 2（警告）不杀。
+  R2 默认关，设了 MEM_WATCHDOG_CRIT_FLOOR_GB 才开：压力等级为 4（危急）→ 杀集合里最大的一个，前提是不小于这个下限；任何一次击杀后
+     冷却 MEM_WATCHDOG_COOLDOWN 秒再考虑下一个（内存释放要时间，不等会连着错杀）。等级 2（警告）不杀。
+     默认关是因为危急说的是整机，不说明是谁造成的：集合里最大的那个可能只是正常任务。
   杀法：下手前重扫一遍，复查目标 → 记录落盘 → 再扫一遍，按同一套条件再查一次（读命令行和写盘在内存危急时会很慢）→ 目标和它的后代
     先 SIGTERM，最多等 3 秒 → 重扫，第三次复查，还活着的 SIGKILL。每个信号发出前还要单独重读那个进程。兄弟进程不动，也不按进程组杀
     （MCP server 的组长是 VSCode）。
@@ -41,7 +42,7 @@
   run                常驻，每 MEM_WATCHDOG_TICK 秒一轮
   once [--kill] [--dry-run] [--top N]   只跑一轮，读数、可杀集合里最大的 N 个、会杀谁，以 JSON 打到 stdout。
                      默认不发信号；带 --kill 才真杀，此时 --dry-run 或 MEM_WATCHDOG_DRY_RUN=1 任一个仍能拦住
-  status             常驻在不在跑、最近的击杀、此刻占用前几名
+  status             常驻在不在跑、最近的击杀、阈值、此刻占用前几名。阈值按跑 status 的这个终端的环境变量算，常驻进程自己用的看它日志里的「开始」
 
 击杀记录：$MEM_WATCHDOG_DIR/kills.jsonl，一行一条，发信号之前落盘（hooks/mem_kill_notice.sh 在命令结束的瞬间就来读，晚写它就看不到）。
   落盘之后才放弃的，再追加一条同 id、带 aborted 的，以后一条为准（read_kills 已经合并好）。
@@ -50,12 +51,14 @@
 压力变化：$MEM_WATCHDOG_DIR/pressure.log，等级变了才记一行「时间 旧等级 新等级 空闲百分比」，用来事后算这台机器有多久处于警告级。
   只有常驻进程写。旧等级是 - 表示常驻刚启动：前一段到哪儿结束不知道，别把停机那段算进去。
 
-旋钮（环境变量）：MEM_WATCHDOG_TICK（2）· MEM_WATCHDOG_CAP_GB（6）· MEM_WATCHDOG_CRIT_FLOOR_GB（1）· MEM_WATCHDOG_COOLDOWN（10）·
+旋钮（环境变量）：MEM_WATCHDOG_TICK（2）· MEM_WATCHDOG_CAP_GB（8）· MEM_WATCHDOG_COOLDOWN（10）·
+  MEM_WATCHDOG_CRIT_FLOOR_GB（没设 = R2 关；设了 = R2 开，值是下限，0 = 开着且不设下限）·
   MEM_WATCHDOG_DRY_RUN（1 = 照常判定和记录，不发信号、不弹通知）· MEM_WATCHDOG_DIR（~/.cache/mem-watchdog）·
   MEM_WATCHDOG_ONLY_CLAUDE_PID（只管这一个 claude 的后代；真杀的测试靠它不碰别的会话）·
   MEM_WATCHDOG_FAKE_FILE（测试注入：假数据文件，形状见 FakeSystem；这个模式下绝不碰真进程）。
-  值不合法就报错退出，不回落默认：把 DRY_RUN=true 当成「没开空跑」会真杀。DRY_RUN、ONLY_CLAUDE_PID、FAKE_FILE、DIR 设了但为空也算
-  不合法（空串当「没设」分别意味着真杀、管全部会话、碰真进程、写进常驻进程的状态目录）。
+  值不合法就报错退出，不回落默认：把 DRY_RUN=true 当成「没开空跑」会真杀。DRY_RUN、CRIT_FLOOR_GB、ONLY_CLAUDE_PID、FAKE_FILE、DIR
+  设了但为空也算不合法（空串当「没设」分别意味着真杀、R2 悄悄关着、管全部会话、碰真进程、写进常驻进程的状态目录）。
+  TICK、CAP_GB、COOLDOWN 设成空串等于没设，用默认值。
 
 已知限制：
   · 常驻进程起来之前（或重启期间）就已经成了孤儿的进程不管。once / status 是单次扫描，同样看不到它们。
@@ -83,7 +86,9 @@
   · 击杀过程持续抛错（扫不了表、发信号被拒）时：每轮重记一条、重发 SIGTERM，但到不了 SIGKILL，记录文件一直涨；这些记录不带 aborted，
     通知 hook 会当成真杀报给会话。
   · claude 进程自己不受管。它内嵌的 grep / find 也是同一个可执行文件，一并放过。
-  · R1 看单个进程：一群各占 2G 的 worker 只有到系统危急时才由 R2 逐个处理。
+  · R1 看单个进程：一群各占 2G 的 worker 谁都不超上限，R2 默认又关着，合起来把内存吃满也没人管。要管就设
+    MEM_WATCHDOG_CRIT_FLOOR_GB（比如 1）打开 R2，系统危急时从最大的杀起，一次一个。常驻进程看不到终端里 export 的值，要写进它的 plist 的
+    EnvironmentVariables 再重新加载；重跑安装脚本会重写 plist，加的那项就没了，R2 又关上。
 """
 from __future__ import annotations
 
@@ -161,10 +166,18 @@ def _env_pid(name: str) -> Optional[int]:
     return int(raw)
 
 
+def _env_crit_floor_bytes() -> Optional[float]:
+    name = "MEM_WATCHDOG_CRIT_FLOOR_GB"
+    raw = os.environ.get(name)
+    if raw == "":       # knob 把空串当没设，在这里就是 R2 悄悄关着
+        raise StartError(f"{name} 设成了空串：要关 R2 就别设它")
+    return None if raw is None else knob(name, 0) * GB      # 走到这里一定设了，默认值 0 用不上
+
+
 class Config(NamedTuple):
     tick_sec: float
     cap_bytes: float
-    crit_floor_bytes: float
+    crit_floor_bytes: Optional[float]       # None = R2 关；0 是开着、不设下限
     cooldown_sec: float
     dry_run: bool
     only_claude_pid: Optional[int]
@@ -172,11 +185,15 @@ class Config(NamedTuple):
     @classmethod
     def from_env(cls, dry_run: bool = False) -> "Config":
         return cls(tick_sec=_positive_knob("MEM_WATCHDOG_TICK", 2),
-                   cap_bytes=_positive_knob("MEM_WATCHDOG_CAP_GB", 6) * GB,
-                   crit_floor_bytes=knob("MEM_WATCHDOG_CRIT_FLOOR_GB", 1) * GB,
+                   cap_bytes=_positive_knob("MEM_WATCHDOG_CAP_GB", 8) * GB,
+                   crit_floor_bytes=_env_crit_floor_bytes(),
                    cooldown_sec=knob("MEM_WATCHDOG_COOLDOWN", 10),
                    dry_run=_env_flag("MEM_WATCHDOG_DRY_RUN") or dry_run,
                    only_claude_pid=_env_pid("MEM_WATCHDOG_ONLY_CLAUDE_PID"))
+
+    def describe_thresholds(self) -> str:
+        crit_rule = "关" if self.crit_floor_bytes is None else f"开，下限 {self.crit_floor_bytes / GB:g}G"
+        return f"单进程上限 {self.cap_bytes / GB:g}G，R2（系统危急时杀最大的）{crit_rule}"
 
 
 def state_dir() -> Path:
@@ -693,7 +710,7 @@ class Watchdog:
         readings = self.readings()
         candidates = [reading for reading in readings if reading.process.identity not in self._struck]
         rule, targets = "R1", [reading for reading in candidates if reading.footprint > self.config.cap_bytes]
-        if not targets and pressure == PRESSURE_CRITICAL and self._is_cooled_down():
+        if not targets and self.config.crit_floor_bytes is not None and pressure == PRESSURE_CRITICAL and self._is_cooled_down():
             rule, targets = "R2", [reading for reading in candidates[:1] if reading.footprint >= self.config.crit_floor_bytes]
         kills = self._strike(rule, targets, pressure, free_pct) if targets else []
         return {"pressure": pressure, "free_pct": free_pct, "readings": readings, "kills": kills}
@@ -860,8 +877,7 @@ def cmd_run(_args) -> int:
     _lock = _acquire_run_lock(directory)
     os.close(open_kills_for_append(directory))      # 先建空文件：通知 hook 从第一次调用起就能记下「看到哪了」
     watchdog = Watchdog(config, system, directory)
-    log.info("开始：每 %gs 一轮，单进程上限 %gG，危急时下限 %gG%s", config.tick_sec, config.cap_bytes / GB,
-             config.crit_floor_bytes / GB, "，空跑（只记录不杀）" if config.dry_run else "")
+    log.info("开始：每 %gs 一轮，%s%s", config.tick_sec, config.describe_thresholds(), "，空跑（只记录不杀）" if config.dry_run else "")
     last_failure, last_failure_at = "", 0.0
     for forked_pids in system.wakes(config.tick_sec):
         try:
@@ -885,7 +901,7 @@ def cmd_once(args) -> int:
     watchdog = Watchdog(config, open_system(), state_dir())
     outcome = watchdog.run_round()
     report = {"dry_run": config.dry_run, "cap_gb": round(config.cap_bytes / GB, 3),
-              "crit_floor_gb": round(config.crit_floor_bytes / GB, 3),
+              "crit_floor_gb": None if config.crit_floor_bytes is None else round(config.crit_floor_bytes / GB, 3),
               "pressure": outcome["pressure"], "free_pct": outcome["free_pct"],
               "claude_pids": sorted(watchdog.claudes), "killable_count": len(outcome["readings"]),
               "killable_top": [watchdog.describe(reading) for reading in outcome["readings"][:args.top]],
@@ -916,7 +932,9 @@ def cmd_status(args) -> int:
         mark = f"（{kill['aborted']}）" if kill["aborted"] else "（空跑，没真杀）" if kill["dry_run"] else ""
         print(f"  {kill['time']} {kill['rule']}{mark} {kill['footprint_gb']}G pid {kill['pid']} "
               f"会话 {kill['claude_pid']}：{kill['command'][:160]}")
-    watchdog = Watchdog(Config.from_env(), open_system(), directory)
+    config = Config.from_env()
+    print(f"阈值（按这个终端的环境变量）：{config.describe_thresholds()}")
+    watchdog = Watchdog(config, open_system(), directory)
     watchdog.observe()
     print(f"可杀集合：{len(watchdog.killable)} 个进程（本次单独扫描，看不到常驻进程记着的孤儿）")
     for reading in watchdog.readings()[:args.top]:

@@ -2,7 +2,7 @@
 """内存看门狗、击杀通知 hook、安装脚本的变异自证：逐条改坏一处判据，确认测试里对应的用例真的转红。
 
 跑法：python3 scripts/hooks/tests/mem_watchdog_mutants.py [名字里的关键字]（改了判据再跑，不进日常测试）
-  全跑占满 4 个 worker，168 条在有负载的机器上实测约 44 分钟；走独占槽：python3 scripts/heavy_slot.py run --label mw-mutants -- <上面那条命令>
+  全跑占满 4 个 worker，有负载的机器上实测 168 条约 44 分钟，现在多少条按比例估；走独占槽：python3 scripts/heavy_slot.py run --label mw-mutants -- <上面那条命令>
 改坏的是临时目录里的副本。needs_e2e 的几条要真发信号才验得出，只收「不影响可杀集合」的变异；其余一律跳过真杀那段。
 退出码：有变异没转红、转红的不是预期用例、或原样副本不绿 → 1。
 """
@@ -143,6 +143,24 @@ MUTANTS = [
     Mutant("冷却到点不放行", WATCHDOG, "self._last_strike_at >= self.config.cooldown_sec", "self._last_strike_at > self.config.cooldown_sec", "D6"),
     Mutant("R1 也受冷却限制", WATCHDOG, "if reading.footprint > self.config.cap_bytes]",
            "if reading.footprint > self.config.cap_bytes and self._is_cooled_down()]", "D7"),
+    # 默认阈值与 R2 的开关
+    Mutant("默认上限写回 6", WATCHDOG, '"MEM_WATCHDOG_CAP_GB", 8)', '"MEM_WATCHDOG_CAP_GB", 6)', "M1 M6 M7"),
+    Mutant("默认上限放宽到 10", WATCHDOG, '"MEM_WATCHDOG_CAP_GB", 8)', '"MEM_WATCHDOG_CAP_GB", 10)', "M1 M2"),
+    Mutant("下限没设时按 1G 开着 R2", WATCHDOG, "return None if raw is None else knob(name, 0) * GB", "return GB if raw is None else knob(name, 0) * GB",
+           "M3 M4 M5 M6 M7"),
+    Mutant("下限为空时仍然执行 R2", WATCHDOG, "self.config.crit_floor_bytes is not None and ", "", "M3 M5",
+           also=(("if reading.footprint >= self.config.crit_floor_bytes]", "if reading.footprint >= (self.config.crit_floor_bytes or 0)]"),)),
+    Mutant("下限为空时拿它去比大小", WATCHDOG, "self.config.crit_floor_bytes is not None and ", "", "M3 M5"),
+    Mutant("设了下限也不执行 R2", WATCHDOG, "self.config.crit_floor_bytes is not None and ", "self.config.crit_floor_bytes is None and ", "D1 D4 M8"),
+    Mutant("下限 0 当成关", WATCHDOG, "self.config.crit_floor_bytes is not None and ", "self.config.crit_floor_bytes and ", "M11"),
+    Mutant("下限空串当没设", WATCHDOG, '    if raw == "":       # knob', "    if False:       # knob", "F6.9"),
+    Mutant("下限不校验写法", WATCHDOG, "else knob(name, 0) * GB", 'else float(re.sub("[^0-9.]", "", raw) or 0) * GB', "F6.10 F6.11"),
+    Mutant("R2 开着也说关", WATCHDOG, 'crit_rule = "关" if self.crit_floor_bytes is None else', 'crit_rule = "关" if True else', "M9 M10"),
+    Mutant("R2 关着也说开", WATCHDOG, 'crit_rule = "关" if', 'crit_rule = "开，下限 1G" if', "M6 M7"),
+    Mutant("启动日志不说阈值", WATCHDOG, "config.tick_sec, config.describe_thresholds(),", 'config.tick_sec, "",', "M6 M9"),
+    Mutant("status 不说阈值", WATCHDOG, '    print(f"阈值（按这个终端的环境变量）：{config.describe_thresholds()}")\n', "", "M7 M10"),
+    Mutant("once 在 R2 关着时报 0", WATCHDOG, '"crit_floor_gb": None if', '"crit_floor_gb": 0 if', "M4"),
+    Mutant("once 在 R2 开着时也报 null", WATCHDOG, '"crit_floor_gb": None if config.crit_floor_bytes is None else', '"crit_floor_gb": None if True else', "M8 M11"),
     Mutant("压力读不到拖垮整轮", WATCHDOG, "        except OSError:\n            if self._is_pressure", "        except ZeroDivisionError:\n            if self._is_pressure", "D9"),
     Mutant("压力日志不限流", WATCHDOG, "if self._is_pressure_readable:", "if True:", "D10"),
     # 空跑与健壮性
@@ -154,7 +172,7 @@ MUTANTS = [
     Mutant("一轮出错就退出", WATCHDOG, "except Exception as err:", "except OSError as err:", "F3"),
     Mutant("故障日志不限流", WATCHDOG, "if repr(err) != last_failure or now", "if True or now", "F4"),
     Mutant("记录写不进就不杀", WATCHDOG, "        except OSError:\n            log.exception(\"击杀", "        except ZeroDivisionError:\n            log.exception(\"击杀", "F5"),
-    Mutant("上限允许为 0", WATCHDOG, '_positive_knob("MEM_WATCHDOG_CAP_GB", 6)', 'knob("MEM_WATCHDOG_CAP_GB", 6)', "F6.1"),
+    Mutant("上限允许为 0", WATCHDOG, '_positive_knob("MEM_WATCHDOG_CAP_GB", 8)', 'knob("MEM_WATCHDOG_CAP_GB", 8)', "F6.1"),
     Mutant("DRY_RUN=true 当成没开", WATCHDOG, 'if raw not in (None, "0", "1"):', "if False:", "F6.4 F6.5"),
     Mutant("记录带出环境变量", WATCHDOG, '.split(b"\\0")[:argc]', '.split(b"\\0")', "I1"),
     Mutant("量 RSS", WATCHDOG, "return usage.phys_footprint", "return usage.resident_size", "I1"),

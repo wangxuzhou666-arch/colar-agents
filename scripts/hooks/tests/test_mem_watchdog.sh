@@ -22,7 +22,9 @@ cleanup() {
   rm -rf "$T"
 }
 trap cleanup EXIT
-unset MEM_WATCHDOG_TICK MEM_WATCHDOG_CAP_GB MEM_WATCHDOG_CRIT_FLOOR_GB MEM_WATCHDOG_COOLDOWN MEM_WATCHDOG_DRY_RUN MEM_WATCHDOG_ONLY_CLAUDE_PID
+unset MEM_WATCHDOG_TICK MEM_WATCHDOG_COOLDOWN MEM_WATCHDOG_DRY_RUN MEM_WATCHDOG_ONLY_CLAUDE_PID
+# 用例里的占用都按上限 6G、下限 1G 写，和默认值无关；默认值本身由 M 那一节去掉这两个再验
+export MEM_WATCHDOG_CAP_GB=6 MEM_WATCHDOG_CRIT_FLOOR_GB=1
 export MEM_WATCHDOG_DIR="$T/state"
 # 真杀会弹 macOS 通知：换成桩，只留痕不打扰人
 mkdir -p "$T/stub"
@@ -304,6 +306,31 @@ check "D9 压力读不到时 R1 照常，且留日志" 'struck == [("R1", 121)] 
 fake '[F(base(), pressure=None), F(base(), pressure=None), F(base()), F(base(), pressure=None)]'; resident
 check "D10 压力一直读不到时只记一次日志，恢复后再坏才再记" 'err.count("R2 不判") == 2'
 
+# ---- M 默认阈值：上限 8G，没有 R2 ----
+status() { MEM_WATCHDOG_FAKE_FILE="$FAKE" "$PY" "$WATCHDOG" status 2>&1; }
+defaults() { ( unset MEM_WATCHDOG_CAP_GB MEM_WATCHDOG_CRIT_FLOOR_GB; "$@" ); }
+floor_only() { ( unset MEM_WATCHDOG_CAP_GB; export MEM_WATCHDOG_CRIT_FLOOR_GB=2; "$@" ); }
+fake '[F(base(task_mb=7168))]'; defaults once
+check "M1 不设上限：7G 的不杀" 'once["cap_gb"] == 8 and once["kills"] == [] and not kills and not signals'
+fake '[F(base(task_mb=9216))]'; defaults once
+check "M2 不设上限：9G 的杀" 'struck == [("R1", 121)] and signaled == {121}'
+CRISIS='[F(base(task_mb=7168), pressure=4, free=3)]'
+fake "$CRISIS"; defaults once
+check "M3 不设下限：系统危急、最大的有 7G 也不杀，不留记录" 'once["pressure"] == 4 and once["kills"] == [] and not kills and not actions'
+check "M4 不设下限：once 的 crit_floor_gb 是 null" 'once["crit_floor_gb"] is None'
+fake '[F(base(task_mb=7168), pressure=4), F(base(task_mb=7168), pressure=4, now=60)]'; defaults resident
+check "M5 不设下限：常驻同样不杀，每一轮都正常跑完" 'not kills and not actions and "这一轮出错" not in err'
+check "M6 不设下限：启动日志说 R2 关、上限 8G" '"单进程上限 8G，R2（系统危急时杀最大的）关\n" in err'
+fake "$CRISIS"
+expect "M7 不设下限：status 说 R2 关、上限 8G" grep -q "^阈值.*单进程上限 8G，R2（系统危急时杀最大的）关$" <<< "$(defaults status)"
+fake "$CRISIS"; floor_only once
+check "M8 只设下限：R2 照旧生效，once 报出下限" 'struck == [("R2", 121)] and signaled == {121} and (once["cap_gb"], once["crit_floor_gb"]) == (8, 2)'
+fake '[F(base(task_mb=2047), pressure=4)]'; floor_only resident
+check "M9 只设下限：启动日志说 R2 开和下限；不到下限的不杀" '"单进程上限 8G，R2（系统危急时杀最大的）开，下限 2G\n" in err and not kills'
+expect "M10 只设下限：status 说 R2 开和下限" grep -q "^阈值.*R2（系统危急时杀最大的）开，下限 2G$" <<< "$(floor_only status)"
+fake '[F(base(task_mb=100), pressure=4)]'; MEM_WATCHDOG_CRIT_FLOOR_GB=0 once
+check "M11 下限设成 0 是开着、不设下限，不是关" 'struck == [("R2", 121)] and once["crit_floor_gb"] == 0'
+
 # ---- E 空跑 ----
 fake '[F(base(task_mb=9000))]'; once --dry-run
 check "E1 --dry-run 照常记录、标 dry_run，不发信号不弹通知" 'struck == [("R1", 121)] and kills[0]["dry_run"] is True and not actions'
@@ -324,7 +351,8 @@ fake '[F(base(task_mb=9000))]'; mkdir -p "$T/state/kills.jsonl"; once; rmdir "$T
 check "F5 记录写不进去照杀，且留日志" 'signaled == {121} and "写不进去" in err'
 variant=0
 for bad in MEM_WATCHDOG_CAP_GB=0 MEM_WATCHDOG_CAP_GB=6G MEM_WATCHDOG_TICK=0 MEM_WATCHDOG_DRY_RUN=true MEM_WATCHDOG_DRY_RUN= \
-  MEM_WATCHDOG_ONLY_CLAUDE_PID= MEM_WATCHDOG_ONLY_CLAUDE_PID=0 MEM_WATCHDOG_ONLY_CLAUDE_PID=abc; do
+  MEM_WATCHDOG_ONLY_CLAUDE_PID= MEM_WATCHDOG_ONLY_CLAUDE_PID=0 MEM_WATCHDOG_ONLY_CLAUDE_PID=abc \
+  MEM_WATCHDOG_CRIT_FLOOR_GB= MEM_WATCHDOG_CRIT_FLOOR_GB=1G MEM_WATCHDOG_CRIT_FLOOR_GB=-1; do
   variant=$((variant + 1))
   fake '[F(base(task_mb=9000))]'; : > "$T/out.json"
   ( export "${bad?}"; once; exit "$RC" ); rc=$?
@@ -345,7 +373,6 @@ expect "G4 记录文件只有本人可读（命令行可能带密钥）" [ "$(st
 
 # ---- H 单实例与 status ----
 fake '[F(base(task_mb=9000))]'; mkdir -p "$T/state"
-status() { MEM_WATCHDOG_FAKE_FILE="$FAKE" "$PY" "$WATCHDOG" status 2>&1; }
 expect "H1 没有常驻时 status 说没在跑" grep -q "^常驻：没在跑" <<< "$(status)"
 "$PY" -c 'import fcntl,sys,time; f=open(sys.argv[1],"w"); fcntl.flock(f,fcntl.LOCK_EX); print("locked",flush=True); time.sleep(60)' "$T/state/run.lock" > "$T/locked" &
 own_pids+=($!)
