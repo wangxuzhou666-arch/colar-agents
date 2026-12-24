@@ -541,6 +541,8 @@ expect_deny  "R11 内联被拦时指向 Edit / Write"      "$mem_heredoc_edit" "
 expect_allow "R11 危急级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
 
 # CPU 满、内存正常：只拦能自动去工作机的测试和检查，别的照常放行
+# worker_route 遇到认不出的环境变量就不外送，不收干净的话结果会跟着跑测试的机器变
+for name in $(compgen -e | grep -vxE 'PATH|HOME|USER|TMPDIR|LANG|LC_[A-Z]+|HEAVY_SLOT_FAKE_FILE'); do export -n "$name"; done
 mem "1 50 2 100 97"
 expect_deny  "R11 CPU 满：测试去工作机"             "pytest -q tests/test_a.py"  "能去工作机跑，先别直接起：pytest -q tests/test_a.py"
 expect_deny  "R11 CPU 满：提示带读数"               "pytest -q tests"   "本机 CPU 满了（CPU 97%）"
