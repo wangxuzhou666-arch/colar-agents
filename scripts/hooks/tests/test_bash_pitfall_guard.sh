@@ -10,7 +10,8 @@
 # 再改其中一个。规则 5 的变异清单：邻接判定改回「整串有 | 且有 $?」→ 误拦类反例转红；清空末段白名单 → deny 正例转红；
 # 去掉 pipestatus / pipefail 豁免 → 对应反例转红；live 判定改看剥引号后的词 → 单引号 / heredoc / bash -c 反例转红。
 # 规则 10 / 11 的判定器是 heavy_task_check.py / mem_gate_check.py，也共用 shell_segments.py；规则 11 还要 import 上一级目录的
-# heavy_slot.py，所以变异副本要按 <临时目录>/hooks/ + <临时目录>/heavy_slot.py 摆，少了它规则 11 恒放行、正例全红。
+# heavy_slot.py、worker_bid.py、worker_route.py，并看 worker_run.py 在不在，所以变异副本要按 <临时目录>/hooks/ + <临时目录>/*.py 摆，
+# 少了它们规则 11 恒放行、正例全红。
 #
 # 每条规则至少 2 正 2 反，反例优先覆盖规则本身明写的放行例外（venv 绝对路径、cd 锚定、引号等），
 # 因为那些例外才是最容易被后来人"顺手收紧"改坏的部分。
@@ -25,7 +26,10 @@ fail=0
 BARE_DIR=$(mktemp -d)
 VENV_DIR=$(mktemp -d)
 mkdir -p "$VENV_DIR/.venv/bin"
-trap 'rm -rf "$BARE_DIR" "$VENV_DIR"' EXIT
+SCRIPTS_DIR=$(mktemp -d /private/tmp/pitfall-guard.XXXXXX)      # 规则 11 只翻这个目录下的脚本
+trap 'rm -rf "$BARE_DIR" "$VENV_DIR" "$SCRIPTS_DIR"' EXIT
+GUARD=$(cd "$(dirname "$GUARD")" && pwd)/$(basename "$GUARD")
+cd "$BARE_DIR" || exit 1      # 不在 git 仓里：整套 pytest 只在仓里才拦，别的规则拿它当例子的用例不受影响
 # 规则 11 看内存读数：默认注入「正常」，否则在内存吃紧的机器上跑，其他规则的放行用例会被它拦成假红
 export HEAVY_SLOT_FAKE_FILE=$BARE_DIR/mem_readings
 echo "1 50 2 100" > "$HEAVY_SLOT_FAKE_FILE"
@@ -85,8 +89,8 @@ expect_allow "R4 绝对路径 .venv"               "/Users/colar/Desktop/proj/.v
 expect_allow "R4 同条命令先 cd 绝对路径"       "cd /Users/colar/Desktop/x && .venv/bin/python -m pytest" "$BARE_DIR"
 expect_allow "R4 cd \$(git rev-parse --show-toplevel) 锚定" "cd \$(git rev-parse --show-toplevel) && source .venv/bin/activate" "$BARE_DIR"
 expect_allow "R4 wt run 已锚定 cwd"            "bash ~/Desktop/colar-agents/scripts/wt run orchestration env PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest" "$BARE_DIR"
-expect_allow "R4 cd \$W 变量目录"              "cd \$W && .venv/bin/python -m pytest" "$BARE_DIR"
-expect_allow "R4 cd \"\$W\" 带引号变量目录"    "cd \"\$W\" && .venv/bin/python -m pytest" "$BARE_DIR"
+expect_allow "R4 cd \$W 变量目录"              "cd \$W && .venv/bin/python -m pytest a.py" "$BARE_DIR"
+expect_allow "R4 cd \"\$W\" 带引号变量目录"    "cd \"\$W\" && .venv/bin/python -m pytest a.py" "$BARE_DIR"
 expect_allow "R4 cd ~/x 家目录相对"            "cd ~/Desktop/x && source .venv/bin/activate" "$BARE_DIR"
 expect_allow "R4 pushd 也算锚定"               "pushd /Users/colar/Desktop/x >/dev/null && .venv/bin/python -m pytest" "$BARE_DIR"
 expect_allow "R4 cwd 自带 .venv/bin"           ".venv/bin/python scripts/x.py" "$VENV_DIR"
@@ -522,15 +526,15 @@ expect_allow "R11 警告级放行 heredoc 文本改写"      "$mem_heredoc_edit"
 expect_allow "R11 警告级不看 heredoc 正文里的命令"  "$mem_heredoc_mention"
 expect_deny  "R11 提示给出能直接套用的改法"         "python3 x.py"      "$SLOT_PY admit --label <名> -- "
 expect_deny  "R11 提示带当前读数"                   "python3 x.py"      "内存压力 2 · 空闲 50%"
-# 提示里的秒数照抄 heavy_slot.py 的默认值（取法同 test_heavy_slot.sh）：只改一边就会教 agent 设错超时
-admit_wait=$(env -u HEAVY_ADMIT_WAIT_MAX -u HEAVY_SLOT_HELD python3 -B -c 'import sys
+# 提示里等多久照抄 heavy_slot.py 的默认值（取法同 test_heavy_slot.sh）：只改一边就会教 agent 等错时间
+admit_waits=$(env -u HEAVY_ADMIT_WAIT_MAX -u HEAVY_CROWD_WAIT_MAX -u HEAVY_SLOT_HELD python3 -B -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import heavy_slot
-heavy_slot.wait_for_admission = lambda **asked: print(round(asked["wait_max"]))
+heavy_slot.wait_for_admission = lambda **asked: print("通常 %d 秒内放行，本机已经有好几个大任务在跑时最多等约 %d 分钟" % (asked["wait_max"], asked["crowd_wait_max"] / 60))
 heavy_slot.exec_command = lambda command: 0
 heavy_slot.main(["admit", "--", "true"])' "$(cd "$(dirname "$GUARD")/.." && pwd)")
-expect_deny  "R11 警告级提示说清最多等多久"         "python3 x.py"      "最多等约 ${admit_wait} 秒就会放行"
-expect_deny  "R11 警告级提示说前台超时通常够用"     "python3 x.py"      "2 分钟前台超时通常够用"
+expect_deny  "R11 警告级提示说清等多久"             "python3 x.py"      "$admit_waits"
+expect_deny  "R11 警告级提示说等得久也别再起一份"   "python3 x.py"      "等得久也别再起一份，前台超时会自动转到后台接着等"
 expect_deny  "R11 多 worker pytest 仍归规则 10"     "pytest -n auto"    "命中 pytest -n auto"
 mem "$CRITICAL"
 expect_deny  "R11 危急级连 heredoc 文本改写也拦"    "$mem_heredoc_edit" "先别直接起：python3 - "
@@ -547,7 +551,6 @@ mem "1 50 2 100 97"
 expect_deny  "R11 CPU 满：测试去工作机"             "pytest -q tests/test_a.py"  "能去工作机跑，先别直接起：pytest -q tests/test_a.py"
 expect_deny  "R11 CPU 满：提示带读数"               "pytest -q tests"   "本机 CPU 满了（CPU 97%）"
 expect_deny  "R11 CPU 满：提示给出能直接套用的改法" "pytest -q tests"   "$SLOT_PY admit --label <名> -- "
-expect_deny  "R11 CPU 满：小测试怎么留在本机"       "pytest -q tests"   "加 --here"
 expect_deny  "R11 CPU 满：cd 之后、带重定向的也认"  "cd / && python3 -m pytest -q tests 2>&1 | tail -5"  "先别直接起：python3 -m pytest -q tests"
 expect_allow "R11 CPU 满：别的脚本照常"             "python3 x.py"
 # guard 里的名字粗筛不许比 worker_route 认的窄：它认的工具逐个来一遍
@@ -559,7 +562,7 @@ import worker_route as route
 print(*sorted(route.CHECK_TOOLS), *(f"python3 -m {name}" for name in sorted(route.CHECK_MODULES)), sep="\n")
 print("py.test", "npx vitest run", "npx tsc --noEmit", "node --test", "npx tsx --test a.ts", "ruff check .", sep="\n")' "$(dirname "$GUARD")/..")
 expect_allow "R11 CPU 满：只能在本机跑的测试照常"   "pytest --lf"
-expect_allow "R11 CPU 满：已经走放行口的照常"       "python3 $SLOT_PY admit --label a -- pytest -q tests"
+expect_allow "R11 CPU 满：已经走放行口的照常"       "$SLOT_PY admit --label a -- pytest -q tests"
 expect_allow "R11 CPU 满：只是提到"                 "grep pytest a.md"
 expect_allow "R11 CPU 满：只问版本"                 "pytest --version"
 expect_allow "R11 CPU 满：只看帮助"                 "ruff check -h"
@@ -575,6 +578,82 @@ mem "1 50 2 100 84"
 expect_allow "R11 CPU 没到线"                       "pytest -q tests"
 mem "1 50 2 100 xx"
 expect_allow "R11 CPU 读不到就放行"                 "pytest -q tests"
+
+# 整套 pytest：不管忙不忙，没走派活脚本就拦
+mem "1 50 2 100"
+REPO=$BARE_DIR/repo
+mkdir -p "$REPO/.git" "$BARE_DIR/my repo/.git"
+script() { cat > "$SCRIPTS_DIR/$1"; }
+script direct.sh <<< $'cd "$1" || exit 9\nPY=/x/bin/python\n"$PY" -B -m pytest -q > "$2/a.log" 2>&1; echo "rc=$?"'
+script outer.sh <<< "bash $SCRIPTS_DIR/direct.sh $REPO /x"
+script named.sh <<< "cd $REPO; pytest -q tests/test_a.py"
+script admitted.sh <<< "cd $REPO; $SLOT_PY admit --label a -- pytest -q > a.log"
+cp "$SCRIPTS_DIR/direct.sh" "$REPO/check.sh"
+script deep1.sh <<< "bash $SCRIPTS_DIR/deep2.sh"
+script deep2.sh <<< "bash $SCRIPTS_DIR/deep3.sh"
+script deep3.sh <<< "bash $SCRIPTS_DIR/deep4.sh"
+script deep4.sh <<< "cd $REPO; pytest -q"
+for n in 1 2 3; do for _ in $(seq 60); do echo "bash $SCRIPTS_DIR/fan$((n + 1)).sh"; done | script fan$n.sh; done
+script fan4.sh <<< "echo done"
+SUITE="整套测试先问工作机，别直接在本机起："
+while IFS=$'\t' read -r label segment command; do
+  expect_deny "R11 整套：$label" "$command" "$SUITE$segment"
+done <<CASES
+直接敲	.venv/bin/python -m pytest -q	(cd $REPO && time CI=1 .venv/bin/python -m pytest -q 2>&1 | tail -6)
+解释器写在变量里	/x/bin/python -B -m pytest	PY=/x/bin/python; cd $REPO; \$PY -B -m pytest
+点的是目录、有不跑的文件	pytest tests --ignore tests/a.py	cd $REPO && pytest tests --ignore tests/a.py
+在命令替换里	uv run pytest -q	cd $REPO && last=\$(uv run pytest -q | tail -1)
+在临时脚本里	direct.sh 里的 /x/bin/python -B -m pytest -q	bash $SCRIPTS_DIR/direct.sh $REPO /x
+临时脚本直接执行	direct.sh 里的 /x/bin/python	cd $SCRIPTS_DIR && ./direct.sh $REPO /x
+脚本里再套脚本	outer.sh 里的 direct.sh 里的 /x/bin/python	zsh -x $SCRIPTS_DIR/outer.sh
+脚本外面包了派活脚本	direct.sh 里的 /x/bin/python	S=${SLOT_PY#python3 }; python3 -B "\$S" admit --label a -- bash $SCRIPTS_DIR/direct.sh $REPO /x
+派活脚本和测试之间隔着 bash -c	pytest -q	cd $REPO && $SLOT_PY run -- bash -c 'pytest -q > a.log; tail a.log'
+派活脚本后面直接跟脚本	direct.sh 里的 /x/bin/python	$SLOT_PY admit --label a -- $SCRIPTS_DIR/direct.sh $REPO /x
+派活脚本说了在哪跑都行，还是隔着 bash -c	pytest -q	cd $REPO && $SLOT_PY admit --anywhere -- bash -c 'pytest -q | tee a.log'
+脚本套了好几层	deep1.sh 里的 deep2.sh 里的 deep3.sh 里的 deep4.sh 里的 pytest -q	bash $SCRIPTS_DIR/deep1.sh
+先查语法再跑	direct.sh 里的 /x/bin/python	bash -n $SCRIPTS_DIR/direct.sh && bash $SCRIPTS_DIR/direct.sh $REPO /x
+在反引号里	pytest -q 	cd $REPO && last=\`pytest -q\`
+目录名里有空格	pytest -q	cd "$BARE_DIR/my repo" && pytest -q
+CASES
+while IFS=$'\t' read -r label command; do
+  expect_allow "R11 整套：$label" "$command"
+done <<CASES
+点了名的文件	cd $REPO && pytest -q tests/test_a.py
+用 -k 挑的	cd $REPO && pytest -q -k face
+参数里有认不出来的变量	cd $REPO && pytest -q \$FILES
+参数是命令替换拼的	cd $REPO && pytest -q \$(git diff --name-only)
+参数是反引号拼的	cd $REPO && pytest -q \`cat files.txt\`
+参数是 xargs 送的	cd $REPO && git diff --name-only -- tests | xargs pytest -q
+参数是通配符	cd $REPO && pytest -q tests/test_fa*
+文件名在数组里	cd $REPO; FILES=(tests/test_a.py tests/test_b.py); pytest -q "\${FILES[@]}"
+文件名和选项在一个变量里	cd $REPO; ARGS="tests/test_a.py -q"; pytest \${ARGS}
+变量先空着、再往后加	cd $REPO; ARGS=""; ARGS+=" tests/test_a.py"; pytest \$ARGS
+-k 和别的短选项连写	cd $REPO && pytest -xk face
+只列不跑	cd $REPO && pytest --fixtures
+只查语法	bash -n $SCRIPTS_DIR/direct.sh
+不在 git 仓里	cd $BARE_DIR && pytest -q
+已经走了派活脚本	cd $REPO && $SLOT_PY admit --label a -- pytest -q 2>&1 | tail -3
+已经派到工作机	cd $REPO && python3 /x/worker_run.py run -- bash -c 'pytest -q > a.log'
+说了为什么要在本机	$SLOT_PY admit --here --why 读本机文件 -- bash $SCRIPTS_DIR/direct.sh $REPO /x
+说了为什么要在本机，用等号连着写	$SLOT_PY admit --here --why=读本机文件 -- bash $SCRIPTS_DIR/direct.sh $REPO /x
+脚本里点了名的文件	bash $SCRIPTS_DIR/named.sh
+脚本里已经走了派活脚本	bash $SCRIPTS_DIR/admitted.sh
+仓里自己的脚本	bash $REPO/check.sh $REPO /x
+脚本不存在	bash $SCRIPTS_DIR/missing.sh
+只是提到	cd $REPO && grep -rn "pytest -q" docs
+沙箱里的	cd $REPO && sandbox-exec -f p.sb pytest -q
+带着认不出的变量	cd $REPO && DATABASE_URL=x pytest -q
+CASES
+expect_deny  "R11 整套：提示给出能直接套用的改法"   "cd $REPO && pytest"  "$SLOT_PY admit --label <名> -- "
+expect_deny  "R11 整套：提示只能在本机的怎么写"     "cd $REPO && pytest"  "admit --here --why <原因> --"
+expect_deny  "R11 整套：提示改脚本和跑脚本要分两条"   "cd $REPO && pytest"  "先单独一条命令改好，下一条再跑"
+HEAVY_WORKER_RUN=/nonexistent expect_allow "R11 整套：没有工作机就不拦" "cd $REPO && pytest"
+began=$SECONDS
+expect_allow "R11 整套：脚本一层层反复调别的脚本" "bash $SCRIPTS_DIR/fan1.sh"
+took=$((SECONDS - began))
+if [ $took -lt 10 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL R11 整套：同一个脚本翻了很多遍（${took}s，这个钩子的时限是 10 秒）"; fi
+mem "$CRITICAL"
+expect_deny  "R11 整套：内存吃紧时也按整套的说"     "cd $REPO && pytest"  "${SUITE}pytest"
 
 # 粗筛口径：guard 里的 bash 判断只是省一次 python，结论必须处处等于 heavy_slot.py 自己的内存闸（含它的默认阈值）
 GUARD_DIR=$(cd "$(dirname "$GUARD")" && pwd)
