@@ -39,12 +39,16 @@ Mac 经 SSH 把代码送过去，在那边跑，日志实时回来。连接只�
 python3 ~/Desktop/colar-agents/scripts/heavy_slot.py run --label <名字> -- <原来的命令>
 ```
 
-- 不想占重任务槽就把 `run` 换成 `admit`。两样都闲时直接在 Mac 起；要排队就两边一起排；Mac 的 CPU 满了（≥ 85%）先问工作机，约 30 秒没接下再两边一起等。
-  CPU 满时直接敲测试命令会被 hook 拦下来，提示里就是这个写法。几秒就跑完的加 `--here`。
+- 不想占重任务槽就把 `run` 换成 `admit`。它按这个顺序定在哪跑：
+  - 整套 pytest（没点名文件、没用 `-k` 挑）：总是先问工作机，最多等 5 分钟，没接下再两边一起等。环境里装了 pytest-xdist 就在那边开 8 路跑。
+  - 其他 pytest、而 Mac 上还有别的在跑，或者 Mac 的 CPU 满了（≥ 85%）：先问工作机，约 30 秒没接下再两边一起等。
+  - 其余的 Mac 能起就直接在 Mac 起，要排队就两边一起排。
+- Mac 上同时跑的到了 3 个，新的就一个一个放；大任务到了 5 个就等跑完一个。最多等约 10 分钟，等不到照常放行。等的时候别再起一份。
+- 整套 pytest 直接敲、或者写在临时脚本里直接跑，会被 hook 拦下来，提示里就是改法：`admit` 写在脚本里 pytest 那一行前面，不要包在脚本外面。
 - 公认的测试和检查自动两边排：pytest、unittest、`vitest run`、jest、`node --test`、`tsx --test`、`tsc --noEmit`、eslint、`ruff check`、
-  mypy、pyright。写在 `npm test`、`uv run`、`bash -c` 里面的也认得，只有 pytest 例外：直接写，套在 `bash -c` 里就只在 Mac 排。
+  mypy、pyright。写在 `npm test`、`uv run`、`bash -c` 里面的也认得，只有 pytest 例外：直接写，套在 `bash -c` 或脚本里就只在 Mac 排。
 - 其他命令默认留在 Mac。确定它只用仓里的代码、在哪跑都一样，就加 `--anywhere`。
-- 一定要在 Mac 跑就加 `--here`。
+- 一定要在 Mac 跑（读本机的私有文件、对照环境差异）就写 `--here --why <原因>`。只写 `--here` 不算数。
 - 命令里写着密钥的留在 Mac，加了 `--anywhere` 也不送。环境变量只带认得的：测试工具自己的开关、数字、真假、本机真有的路径。
 - pytest 在工作机上没过的和跳过的，会自动在 Mac 上再跑一遍那几条。最后的退出码已经算上这一步，直接用。
 - 退出码 75：没排到；或者大部分跑完了，但 Mac 内存一直太紧，剩那几条没能再跑。都不算数，过会儿重跑。
