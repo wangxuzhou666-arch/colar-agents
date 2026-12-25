@@ -8,10 +8,11 @@
 
 结果怎么用（settle）：先排除环境差异，本机说了算——
   · 一次 pytest：没过的和跳过的在本机再跑一遍。跳过的也要跑：「缺某样东西就跳过」的用例，在那边缺（没送过去）、在本机不缺，
-    不补跑就成了没验过也算绿；
-  · 红得不像测试没过（收集就报错、被信号杀掉、命令找不到、失联、红得太多），或者覆盖率也没到门槛 → 回本机整条重跑；
+    不补跑就成了没验过也算绿。点名的文件整份跳过时 pytest 退 5（一条都没跑），也一样补；
+  · 红得不像测试没过（收集就报错、被信号杀掉、有一路中途崩了、命令找不到、失联、红得太多），或者覆盖率也没到门槛 → 回本机整条重跑；
   · 超过我们给的内存上限 → 加到顶再派一次；
-  · 其他检查工具：原样返回，提醒一句是在那边跑的，怀疑环境差异就加 --here。
+  · 我们自己多开了几路、又可能是多开惹的（内存撑爆、不认 -n、-x 见红就停、几路收集到的不一样）→ 改成一路再派一次；
+  · 其他检查工具：原样返回，提醒一句是在那边跑的，怀疑环境差异就加 --here --why。
   调用方自己说 --anywhere 的命令可能有副作用，只有确定没开始才回本机，其余原样返回。
 """
 from __future__ import annotations
@@ -29,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from worker_route import AUTO_WORKERS, MAX_GB, Route, split_env, xdist_workers
+from worker_route import AUTO_WORKERS, MAX_GB, SERIAL, Route, split_env, xdist_workers
 
 WORKER_RUN = Path(os.environ.get("HEAVY_WORKER_RUN") or Path(__file__).resolve().with_name("worker_run.py"))
 NOT_STARTED, TOOL_ERROR = 75, 125       # worker_run 的退出码约定
@@ -38,10 +39,15 @@ WITHDRAW_SEC = 30
 RECHECK_MAX = 300                       # 红得比这还多，多半是那边环境不对，逐条复核没有意义
 OUT_OF_MEMORY = 128 + signal.SIGKILL
 CANCELLED = {128 + signal.SIGINT, 128 + signal.SIGTERM}
-PYTEST_TESTS_FAILED, PYTEST_NOTHING_COLLECTED = 1, 5
+PYTEST_TESTS_FAILED, PYTEST_INTERRUPTED, PYTEST_USAGE_ERROR, PYTEST_NOTHING_COLLECTED = 1, 2, 4, 5
 STOPPED_EARLY = re.compile(r"stopping after \d+ failures")
+# 下面两句是 pytest-xdist 打的。崩一路它会补一路，崩够次数就不再派发，剩下的没跑也照样退 1
+WORKER_CRASHED = re.compile(r"\[gw\d+\] node down: ")
+UNEVEN_COLLECTION = "Different tests were collected between"
 COVERAGE_GATE = re.compile(r"(FAIL )?Required test coverage of ")       # pytest-cov 的门槛；不够时它让 pytest 退 1，和有测试没过一样
 REPORT_NAME = "report.xml"
+# 几路一起跑时，每一路的数值库再各开满 16 个线程，只会互相抢（同一套测试实测 437 秒，限成一个是 309 秒）
+ONE_THREAD_EACH = dict.fromkeys(("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OPENCV_FOR_THREADS_NUM"), "1")
 LABEL_REJECTS = re.compile(r"[^\w .:/@+#-]")
 
 
@@ -73,7 +79,12 @@ class Bid:
             say(f"这些环境变量认不出是开关还是密钥，不带去工作机：{' '.join(unknown)}。要带就写进命令：env 名字=值 …")
         (cache_dir / REPORT_NAME).unlink(missing_ok=True)       # 换大内存再派时，上一次的报告不能冒充这次的
         env.update(HEAVY_SLOT_HELD="worker", PYTEST_XDIST_AUTO_NUM_WORKERS=str(AUTO_WORKERS))
-        command = route.command if route.pytest_args is None else pytest_command(route, cache_dir)
+        if route.pytest_args is None:
+            command = route.command
+        else:
+            command = pytest_command(route, cache_dir, *route.worker_args)
+            if xdist_workers([*route.pytest_args, *route.worker_args]) not in {None, *SERIAL}:
+                env = {**ONE_THREAD_EACH, **env}
         self._argv = [sys.executable, str(WORKER_RUN), "run", "--strict", "--detach", "--repo", str(route.repo_dir),
                       "--mem", f"{route.mem_gb}G", "--label", LABEL_REJECTS.sub("_", label)[:60], "--wait-max", f"{wait_max:.0f}",
                       *(f"--env={name}={value}" for name, value in env.items()), "--", *command]
@@ -187,6 +198,12 @@ def worker_log(job: str) -> str:
     return replay.stdout
 
 
+def has_covered(seen: set[Case], cases: set[Case]) -> bool:
+    """本机再跑的那次跑到了这几条。整个文件没收集的对文件名：本机收集得到的话，报告里是它里面的一条条用例。"""
+    files = {case.file for case in seen}
+    return all(case in seen or (not case.classname and case.file in files) for case in cases)
+
+
 def recheck(route: Route, job: str, exit_code: int, cache_dir: Path, run_here: Callable[[list[str]], Optional[int]]) -> Verdict:
     """pytest 在工作机上没过的和跳过的，在本机再跑一遍。run_here 返回退出码，本机太紧跑不了返回 None。"""
     report_path = cache_dir / REPORT_NAME
@@ -195,13 +212,19 @@ def recheck(route: Route, job: str, exit_code: int, cache_dir: Path, run_here: C
         say("工作机上那轮没留下逐条的结果，回本机整条重跑")
         return ONLY_HERE
     _, failed, skipped = report
-    if exit_code != 0 and not 0 < len(failed) <= RECHECK_MAX:
+    log = worker_log(job)
+    if WORKER_CRASHED.search(log):
+        say("工作机上有一路中途崩了，可能有没跑到的，回本机整条重跑")
+        return ONLY_HERE
+    if route.worker_args and UNEVEN_COLLECTION in log:
+        say("几路收集到的用例不一样，一条都没跑，改成一路再派一次")
+        return Verdict(next_route=route._replace(worker_args=()))
+    if exit_code == PYTEST_TESTS_FAILED and not 0 < len(failed) <= RECHECK_MAX:
         say(f"工作机上红了 {len(failed) or '说不清多少'} 条，像是那边环境不对，回本机整条重跑")
         return ONLY_HERE
     doubtful = failed | skipped
     if not doubtful:
-        return Verdict(0)
-    log = worker_log(job)
+        return Verdict(exit_code)
     coverage_gate = COVERAGE_GATE.search(log)
     if coverage_gate and coverage_gate[1]:
         say(f"工作机上红了 {len(failed)} 条，覆盖率也没到门槛，只复核这几条不够，回本机整条重跑")
@@ -211,24 +234,32 @@ def recheck(route: Route, job: str, exit_code: int, cache_dir: Path, run_here: C
     say(f"工作机上有 {'，'.join(counts)}，在本机再跑一遍这几条")
     record = cache_dir / "v" / "cache" / "lastfailed"
     record.parent.mkdir(parents=True, exist_ok=True)
-    record.write_text(json.dumps({node_id: True for case in doubtful for node_id in case.node_ids()}), encoding="utf-8")
     is_parallel = xdist_workers(route.pytest_args) is not None
     has_coverage = coverage_gate is not None or any(arg.startswith("--cov") for arg in route.pytest_args)
-    report_path.unlink()        # 本机这次要是没写报告，不能拿那边那份来对
-    code = run_here(pytest_command(route, cache_dir, "--lf", *["-n0"] * is_parallel, *["--no-cov"] * has_coverage))
-    if code is None:
-        say("本机内存太紧，这几条没法在本机再跑，所以这次不算数；缓下来后加 --here 重跑")
-        return Verdict(exit_code or NOT_STARTED)
-    if code not in (0, PYTEST_NOTHING_COLLECTED):       # 整个文件都跳过时，pytest 也退这个码
-        say("这几条在本机也没全过，以这个为准")
-        return Verdict(code)
-    rerun = read_report(report_path)
-    if rerun is None or not doubtful <= rerun.seen:
-        say("有几条在本机没对上，回本机整条重跑")
-        return ONLY_HERE
+    # --lfnf=none：整个文件在本机也跳过时一条都不剩，不带它 pytest 会改成把整套跑一遍
+    command = pytest_command(route, cache_dir, "--lf", "--lfnf=none", *["-n0"] * is_parallel, *["--no-cov"] * has_coverage)
+    whole_files = {case for case in doubtful if not case.classname}
+    for cases in filter(None, (whole_files, doubtful - whole_files)):       # 分两次：混在一起时 --lf 只跑单条的，整个文件的会漏
+        record.write_text(json.dumps({node_id: True for case in cases for node_id in case.node_ids()}), encoding="utf-8")
+        report_path.unlink(missing_ok=True)     # 本机这次要是没写报告，不能拿上一份来对
+        code = run_here(command)
+        if code is None:
+            say("本机内存太紧，这几条没法在本机再跑，所以这次不算数；缓下来后重跑")
+            return Verdict(exit_code or NOT_STARTED)
+        if code not in (0, PYTEST_NOTHING_COLLECTED):       # 整个文件都跳过时，pytest 也退这个码
+            say("这几条在本机也没全过，以这个为准")
+            return Verdict(code)
+        rerun = read_report(report_path)
+        # --lf 只把文件名换成里面的函数和类，类里的用例不会跑，类名留在清单里
+        has_unrun_class = cases is whole_files and json.loads(record.read_text(encoding="utf-8")) != {}
+        if rerun is None or has_unrun_class or not has_covered(rerun.seen, cases):
+            say("有几条在本机没对上，回本机整条重跑")
+            return ONLY_HERE
     if STOPPED_EARLY.search(log[-2000:]):
         say("这几条在本机都过了，但工作机那轮没跑完就停了，回本机整条重跑")
         return ONLY_HERE
+    if exit_code == code == PYTEST_NOTHING_COLLECTED:
+        return Verdict(code)
     say(f"这 {len(doubtful)} 条在本机没有红的，其余在工作机上已经过了，算通过")
     return Verdict(0)
 
@@ -240,16 +271,20 @@ def settle(route: Route, job: str, exit_code: int, cache_dir: Path, run_here: Ca
         return ONLY_HERE
     if exit_code in CANCELLED or not route.is_check:
         return Verdict(exit_code)
+    if exit_code in (PYTEST_INTERRUPTED, PYTEST_USAGE_ERROR, OUT_OF_MEMORY) and route.worker_args:
+        outcome = f"超过了给的 {route.mem_gb}G 内存" if exit_code == OUT_OF_MEMORY else f"退了 {exit_code}"
+        say(f"{AUTO_WORKERS} 路一起跑{outcome}，改成一路再派一次")
+        return Verdict(next_route=route._replace(worker_args=()))
     if exit_code == OUT_OF_MEMORY and route.mem_gb < MAX_GB:
         say(f"超过给的 {route.mem_gb}G 内存，加到 {MAX_GB}G 再派一次")
         return Verdict(next_route=route._replace(mem_gb=MAX_GB))
     if exit_code == OUT_OF_MEMORY:
         say(f"{MAX_GB}G 也不够，本机更装不下，不重跑")
         return Verdict(exit_code)
-    if route.pytest_args is not None and exit_code in (0, PYTEST_TESTS_FAILED):
+    if route.pytest_args is not None and exit_code in (0, PYTEST_TESTS_FAILED, PYTEST_NOTHING_COLLECTED):
         return recheck(route, job, exit_code, cache_dir, run_here)
-    if exit_code >= TOOL_ERROR or (route.pytest_args is not None and exit_code != PYTEST_NOTHING_COLLECTED):
+    if exit_code >= TOOL_ERROR or route.pytest_args is not None:
         say(f"在工作机上退了 {exit_code}，不像是测试没过，回本机整条重跑")
         return ONLY_HERE
-    say("这次是在工作机（Linux）上跑的；红的或者跳过的要是像环境差异，就加 --here 在本机重跑")
+    say("这次是在工作机（Linux）上跑的；红的或者跳过的要是像环境差异，就加 --here --why 对照环境 在本机重跑")
     return Verdict(exit_code)

@@ -206,7 +206,8 @@ if [ -z "$suggest" ]; then
   esac
 fi
 
-# ---- 规则 11：内存吃紧时，没走放行口就起新的脚本 / 测试 / 容器；CPU 满时，能去工作机的测试和检查直接在本机起 ----
+# ---- 规则 11：内存吃紧时，没走放行口就起新的脚本 / 测试 / 容器；CPU 满时，能去工作机的测试和检查直接在本机起；
+#      不管忙不忙，没走派活脚本的整套 pytest ----
 # 多个子 agent 几乎同时各起一个吃内存的脚本，会在一两分钟内压垮整机；子 agent 没有「用户发话」那一刻，
 # memory_watermark（UserPromptSubmit）提醒不到它们，PreToolUse 才拦得到。规则 10 只认多 worker 的 pytest，单进程脚本归这里。
 # 准入判据的例外同规则 8：后果是整机重启、所有会话的进行中工作一起丢，踩一次就够。
@@ -214,9 +215,11 @@ fi
 # 拦：压力 2 或空闲不足 → 只拦脚本类（会起一个执行任意代码的新进程）；压力 4 → 连 python -c / heredoc 这类内联也拦。清单见判定器头注。
 # CPU 满（所有核合起来 ≥ HEAVY_CPU_FULL_PCT，默认 85）而内存正常 → 只拦能自动去工作机的测试和检查，
 #   不拦的话它们直接在本机起，工作机空着也没人去问。
+# 整套 pytest 不管忙不忙都拦（判据见判定器头注）：在本机占十来分钟、几个 G，正是该先问工作机的；等到吃紧再拦，它已经在跑了。
+#   写在临时脚本里、外面再包一层派活脚本的也拦：那样看不出里面是测试，整个脚本只能留在本机。
 # 不拦：两样都正常 · 已经走 heavy_slot.py run / admit 的 · 用 worker_run.py 派到工作机的 · 塔台 todo.mjs · 只是提到。
-# 不设 ALLOW 前缀：放行路径就是 admit，它不占重任务槽，没到危急时只错峰、约 90 秒内放行（数字以 heavy_slot.py 的默认值为准）。
-# 下面只是粗筛，让绝大多数命令不起 python。CPU 那半只看命令里有没有测试 / 检查工具的名字，满没满由判定器采样半秒实测；
+# 不设 ALLOW 前缀：放行路径就是 admit，它不占重任务槽，没到危急时等满就放行（等多久以 heavy_slot.py 的默认值为准）。
+# 下面只是粗筛，让绝大多数命令不起 python。CPU 那半只看命令里有没有测试 / 检查工具的名字和 .sh，满没满由判定器采样半秒实测；
 #   不看 load：它是一分钟平均，刚满时还没涨上来，而且 85% 忙时 load 还不到核数。
 #   内存那半只许比 memory_refusal 宽、不许比它严，所以读不到 / 不是整数都交给判定器定。
 # 判定在同目录 mem_gate_check.py（切词同规则 8 / 9 / 10，内存判据 import ../heavy_slot.py）；判定器缺失或异常一律放行。
@@ -228,9 +231,9 @@ if [ -z "$suggest" ]; then
       < <(sysctl -n kern.memorystatus_vm_pressure_level kern.memorystatus_level 2>/dev/null)
   fi
   # 名单只许比 worker_route 认的宽
-  check_tools='pytest|py\.test|unittest|jest|vitest|eslint|mypy|pyright|ruff|tsc|--test|npm|yarn'
+  check_tools='pytest|py\.test|unittest|jest|vitest|eslint|mypy|pyright|ruff|tsc|--test|npm|yarn|\.sh'
   if ! [[ $cmd =~ $check_tools ]] && [ "$mem_pressure" = 1 ] && [ "$mem_free" -ge "${HEAVY_MIN_FREE_PCT:-20}" ] 2>/dev/null; then
-    : # 内存正常，也没有能去工作机的测试 / 检查
+    : # 内存正常，也没有能去工作机的测试 / 检查、没有可能藏着测试的脚本
   else
     mem_checker="$(dirname "${BASH_SOURCE[0]}")/mem_gate_check.py"
     if [ -f "$mem_checker" ]; then
@@ -240,11 +243,13 @@ if [ -z "$suggest" ]; then
         suggest="本机内存吃紧（${mem_reading}），先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ，也就是 …/heavy_slot.py admit --label <名> -- <原命令>；它前面的 cd、环境变量赋值和后面的管道、重定向、heredoc 都留在原位。admit 不占重任务槽，内存一缓就放行、一次只放一个。测试和检查会自动去工作机；别的命令只要只用到仓里的代码、不碰本机别的东西，在 -- 前面加 --anywhere 也能去，吃内存的活就这么派。多 worker 的 pytest（-n ≥2）用 heavy_slot.py run，不用 admit"
         # 内联类只在危急级才拦；另一半看粗筛读到的压力，和判定器那次读数差一瞬只影响措辞
         if [ "$mem_kind" = cpu ]; then
-          suggest="本机 CPU 满了（${mem_reading}），这段测试 / 检查能去工作机跑，先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ；它前面的 cd、环境变量赋值和后面的管道、重定向都留在原位。它先去问工作机，约 30 秒没接下就在本机照常跑，日志和退出码一样从这里出来。几秒就跑完的，在 -- 前面加 --here 直接在本机跑"
+          suggest="本机 CPU 满了（${mem_reading}），这段测试 / 检查能去工作机跑，先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ；它前面的 cd、环境变量赋值和后面的管道、重定向都留在原位。它先去问工作机，约 30 秒没接下就在本机照常跑，日志和退出码一样从这里出来"
+        elif [ "$mem_kind" = suite ]; then
+          suggest="整套测试先问工作机，别直接在本机起：${mem_segment} 。改法：只在这一段（在脚本里就改脚本里那一行：先单独一条命令改好，下一条再跑；写在同一条里，拦的时候看到的还是旧脚本）的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ；它前面的 cd、环境变量赋值和后面的管道、重定向都留在原位；外面要是还包着一层 heavy_slot.py 就去掉，包在外面看不出里面是测试，只能留在本机。工作机闲着就在那边跑，没接下就回本机排，日志和退出码一样从这里出来；等得久也别再起一份，前台超时会自动转到后台接着等。同一个脚本里只能在本机跑的那几行（比如读本机私有文件的），各自写 admit --here --why <原因> --"
         elif [ "$mem_kind" = inline ] || [ "$mem_pressure" = 4 ]; then
           suggest="${suggest}。现在是危急级：admit 等满也不会放行（退 75），别反复重试；能去工作机的它会自己派过去，去不了的先告诉 Colar。只是改几行文本就用 Edit / Write 工具，不用起进程"
         else
-          suggest="${suggest}。现在还没到危急级，只是错峰：最多等约 90 秒就会放行（同时有几个在等时，后面的每个再晚 15 秒），默认的 2 分钟前台超时通常够用；被包的命令本身耗时长，再用 run_in_background 或加大 timeout"
+          suggest="${suggest}。现在还没到危急级，只是错峰：通常 90 秒内放行，本机已经有好几个大任务在跑时最多等约 10 分钟；等得久也别再起一份，前台超时会自动转到后台接着等"
         fi
       fi
     fi

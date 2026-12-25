@@ -14,7 +14,8 @@ pytest 拦到槽里去。只看 -n：内存乘数是 xdist 的 worker 数；单�
   - 被 uv run / poetry run / pipenv run / wt run <名> 包着的上述命令；其余 sudo / env / timeout / bash -c 包装由 shell_segments 处理
 不命中：
   - -n 0 / -n 1、不带 -n、带 --help
-  - 已经经过槽：命令词是 python*，且第一个参数是 …/heavy_slot.py（heavy_slot.py run … -- pytest -n auto）
+  - 已经走了派活脚本：命令词是 python*，跑的脚本是 …/heavy_slot.py 或 …/worker_run.py（活在工作机上）。脚本前面有 python 自己的选项、
+    路径写在同一条命令赋过值的变量里（HS=…/heavy_slot.py; python3 "$HS" run …）都认
   - 只是「提到」：作为别的命令的参数（grep / echo）、注释、heredoc 正文
 各仓自己接了槽的入口脚本（织锦 clean_check_all.sh / check_all.sh / coverage_snapshot.py）不在这里拦，它们内部排队。
 """
@@ -22,9 +23,11 @@ import re
 import shlex
 import sys
 
-from shell_segments import first_hit, runner_inner
+from shell_segments import expand_word, first_hit, literal_assignments, runner_inner, skip_options
 
 PYTHON = re.compile(r"python[0-9.]*")
+PYTHON_VALUE_OPTS = {"-W", "-X"}
+DISPATCHERS = ("heavy_slot.py", "worker_run.py")
 SERIAL = {"0", "1"}
 
 
@@ -49,26 +52,32 @@ def pytest_hit(args):
     return "pytest -n " + workers
 
 
-def heavy_leaf(base, rest, assigns):
-    if base in ("pytest", "py.test"):
-        return pytest_hit(rest)
-    if PYTHON.fullmatch(base):
-        if rest and rest[0].endswith("heavy_slot.py"):
+def find_heavy(cmd):
+    values = literal_assignments(cmd)
+
+    def leaf(word, rest, _assigns):
+        base = expand_word(word, values).rsplit("/", 1)[-1]
+        if base in ("pytest", "py.test"):
+            return pytest_hit(rest)
+        if PYTHON.fullmatch(base):
+            script = expand_word("".join(rest[skip_options(rest, PYTHON_VALUE_OPTS):][:1]), values)
+            if script.endswith(DISPATCHERS):
+                return None
+            for index, arg in enumerate(rest):
+                if arg == "-m" and rest[index + 1:index + 2] == ["pytest"]:
+                    return pytest_hit(rest[index + 2:])
+                if arg == "-mpytest":
+                    return pytest_hit(rest[index + 1:])
             return None
-        for index, arg in enumerate(rest):
-            if arg == "-m" and rest[index + 1:index + 2] == ["pytest"]:
-                return pytest_hit(rest[index + 2:])
-            if arg == "-mpytest":
-                return pytest_hit(rest[index + 1:])
-        return None
-    inner = runner_inner(base, rest)
-    if inner:
-        return first_hit(shlex.join(inner), heavy_leaf)   # 重走一遍切词：被包的还可能是 env A=1 pytest 或 bash -c
-    return None
+        inner = runner_inner(base, rest)
+        # 重走一遍切词：被包的还可能是 env A=1 pytest 或 bash -c
+        return first_hit(shlex.join(inner), leaf, keep_path=True) if inner else None
+
+    return first_hit(cmd, leaf, keep_path=True)
 
 
 def main():
-    hit = first_hit(sys.stdin.read(), heavy_leaf)
+    hit = find_heavy(sys.stdin.read())
     if hit:
         print(hit)
 

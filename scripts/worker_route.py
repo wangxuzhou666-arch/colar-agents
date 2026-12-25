@@ -10,6 +10,8 @@
   · 命令点名的文件里没有 macOS 专有的东西（MAC_ONLY）；
   · 命令里没有写着密钥（这一条说了 --anywhere 也不派），环境里也没有认不出的变量（见 is_known_setting）。
 认不出来的一律留在本机：该派没派只是多排一会儿队，不该派的派了会报假红。
+整套 pytest（没点名文件、没用 -k 挑）单独标出来：它最占地方，heavy_slot 总是先问工作机；命令没写 -n、环境里又装了 pytest-xdist 的，
+在那边开 AUTO_WORKERS 路跑。
 派出去之后还有两道：worker_run 的 --strict 拒绝要读送不过去的东西的命令；pytest 在那边没过的和跳过的，由 worker_bid 在本机再跑一遍。
 """
 from __future__ import annotations
@@ -26,7 +28,7 @@ from typing import NamedTuple, Optional
 
 # 追加在末尾而不是插到最前：hooks/ 里的文件名不许盖住标准库
 sys.path.append(str(Path(__file__).resolve().parent / "hooks"))
-from heavy_task_check import PYTHON, xdist_workers  # noqa: E402 — 要先补 sys.path
+from heavy_task_check import PYTHON, SERIAL, xdist_workers  # noqa: E402 — 要先补 sys.path
 from shell_segments import MAX_DEPTH, SHELL_C, SHELLS, command_index, runner_inner, skip_options, split_segments  # noqa: E402
 
 CHECK_TOOLS = {"pytest", "jest", "eslint", "mypy", "pyright"}
@@ -38,7 +40,7 @@ LOCAL_ONLY_FLAGS = {
     "--lf", "--last-failed", "--ff", "--failed-first", "--nf", "--new-first", "--sw", "--stepwise", "--sw-skip", "--stepwise-skip",
     "--watch", "-w", "--ui", "--pdb",
 }
-LOCAL_WRAPPERS = {"sudo", "sandbox-exec", "/usr/bin/time"}      # BSD 的 time -l 在 Linux 上不认
+LOCAL_WRAPPERS = {"sudo", "sandbox-exec", "xargs", "/usr/bin/time"}     # xargs 要读标准输入；BSD 的 time -l 在 Linux 上不认
 PYTHON_RUNNERS = {"uv", "poetry", "pipenv"}
 NODE_VALUE_OPTIONS = {"--import", "-r", "--require", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--tsconfig"}
 PACKAGE_RUNNERS = {"npx", "bunx"}
@@ -46,6 +48,10 @@ PACKAGE_MANAGERS = {"npm", "pnpm", "yarn"}
 MAC_ONLY = re.compile(r"[Dd]arwin|osascript|launchctl|plutil|\bpmset\b|memorystatus|hdiutil|codesign|xcrun|pyobjc|AppKit|Quartz|\bmps\b"
                       r"|/Applications/|/opt/homebrew|security find-")
 NAMED_FILE_MAX_BYTES = 1024 ** 2
+
+PICKS_SOME = {"--collect-only", "--co", "--fixtures", "--markers", "--version", "--help", "-h"}      # pytest 只列不跑的
+PICKS_BY_NAME = re.compile(r"-[qvsxl]*k")      # -k 可以接在不带值的短选项后面：-xvk 名字
+SKIPS_SOME = {"--ignore", "--deselect"}     # 后面跟的路径是不跑的，不算点名
 
 LIGHT_GB, SUITE_GB, MAX_GB = 4, 8, 12
 AUTO_WORKERS = 8        # -n auto 在工作机上会按 16 线程起 16 个，内存装不下
@@ -77,6 +83,8 @@ class Route(NamedTuple):
     mem_gb: int
     is_check: bool                  # 自动认出来的测试 / 检查：在本机重跑一遍没有副作用
     pytest_args: Optional[list[str]]    # 整条命令就是一次 pytest 调用时，pytest 自己的参数（command 的尾巴）
+    is_suite: bool = False
+    worker_args: tuple[str, ...] = ()   # 只在工作机上多加的 pytest 参数
 
 
 class Call(NamedTuple):
@@ -207,6 +215,18 @@ def pytest_tail(command: list[str]) -> Optional[list[str]]:
     return tool[1] if tool and tool[0] == "pytest" else None
 
 
+def is_whole_suite(pytest_args: list[str]) -> bool:
+    """没点名文件、没用 -k 挑：多半要跑好几分钟。"""
+    is_named = any(re.search(r"\.py(::|$)", arg) and not arg.startswith("-") and before not in SKIPS_SOME
+                   for before, arg in zip(["", *pytest_args], pytest_args))
+    return not is_named and not any(arg in PICKS_SOME or PICKS_BY_NAME.match(arg) for arg in pytest_args)
+
+
+def has_xdist(program: str, cwd: Path) -> bool:
+    """这个程序所在的虚拟环境装了 pytest-xdist。短名字看不出在哪个环境里，当没装。"""
+    return any((cwd / program).parent.parent.glob("lib/python*/site-packages/xdist"))
+
+
 def with_full_path(command: list[str]) -> list[str]:
     """激活过虚拟环境时 pytest 这样的短名字要靠本机的 PATH 才找得到，换成完整路径再送。"""
     found = shutil.which(command[0])
@@ -234,8 +254,14 @@ def plan_check(command: list[str], calls: list[Call]) -> Route:
         if mac_file:
             raise StayHere(f"{mac_file} 里有 macOS 专有的东西")
         needed_gb = max(needed_gb, memory_gb(name, args))
-    return Route(repo_dir=calls[0].cwd, command=with_full_path(command), mem_gb=needed_gb, is_check=True,
-                 pytest_args=pytest_args)
+    command = with_full_path(command)
+    route = Route(repo_dir=calls[0].cwd, command=command, mem_gb=needed_gb, is_check=True, pytest_args=pytest_args)
+    if pytest_args is None or not is_whole_suite(pytest_args):
+        return route
+    if xdist_workers(pytest_args) is None and has_xdist(command[command_index(command)[1]], calls[0].cwd):
+        worker_args = ("-n", str(AUTO_WORKERS))
+        return route._replace(is_suite=True, worker_args=worker_args, mem_gb=memory_gb("pytest", list(worker_args)))
+    return route._replace(is_suite=True)
 
 
 def plan(command: list[str], cwd: Path, *, anywhere: bool) -> Route:

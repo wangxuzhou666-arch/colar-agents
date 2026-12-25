@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """bash_pitfall_guard 判定器共用的 shell 切词：把整条 Bash 命令切成一个个简单命令，找出真正的命令词。
 
-使用方：docker_prune_check.py（规则 8）、git_safety_check.py（规则 9）、heavy_task_check.py（规则 10）、
-mem_gate_check.py（规则 11）。
+使用方：docker_prune_check.py（规则 8）、git_safety_check.py（规则 9）、heavy_task_check.py（规则 10）、mem_gate_check.py（规则 11）。
 入口 first_hit(cmd, leaf)：对每个简单命令调用 leaf(命令词 basename, 其后的词, 赋值前缀集合)，
-返回第一个非空结果；bash|sh|zsh -c '<脚本>' 与 eval 的脚本递归检查。keep_path=True 时 leaf 收到的是原样的命令词
+返回第一个非空结果；bash|sh|zsh -c '<脚本>' 与 eval 的脚本递归检查，bash x.sh 这种原样交给 leaf。keep_path=True 时 leaf 收到的是原样的命令词
 （要认 .venv/bin/x 这类路径、或 $PY 这类变量的判定器用）。
 runner_inner(base, rest)：剥掉 uv / poetry / pipenv run 与 wt run <名>，给出被包的那段词。
+literal_assignments(cmd) 与 expand_word(word, values)：同一条命令里字面赋过值的变量，换成赋的值再认。
 
 切词口径（宁漏勿误，与 guard 其余规则一致）：
   - 引号内是字面量；双引号整段视为字面量，所以 "$(cmd)" 这类双引号内的命令替换不检查
@@ -48,6 +48,8 @@ RUNNER_VALUE_OPTS = {"--with", "-w", "--with-editable", "--with-requirements", "
                      "--find-links", "-f", "--config-file", "--cache-dir"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 MAX_DEPTH = 3
+DECLARERS = {"export", "local", "typeset", "declare", "readonly"}
+VARIABLE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 # 结束符落在空段上时也要覆盖前一个结束符的「硬边界」：括号 / 命令替换 / 反引号 / 后台符会换掉执行上下文，
 # 邻接判定不能跨过去；其余结束符（尤其续行的换行）落在空段上则沿用前一个，如 `a |<换行>b` 里 b 仍接在 | 后面。
 # 例外是收括号 ")"：它后面再跟 ; 换行 && || 时，以后者为准（见 split_segments_detail.end_segment）
@@ -253,6 +255,25 @@ def command_index(words):
     return assigns, i
 
 
+def literal_assignments(cmd):
+    """独立成段的 NAME=值（含 export / local）。命令前缀里的赋值不收：它对同一段里的 $NAME 不生效。
+    空值也不收：FILES=(a b) 在括号处断开，看着就是空的；ARGS="" 后面多半还有 ARGS+=。"""
+    values = {}
+    for words in split_segments(cmd) or []:
+        _, start = command_index(words)
+        if start < len(words) and words[start] not in DECLARERS:
+            continue
+        values.update(word.split("=", 1) for word in words if ASSIGN.match(word) and not word.endswith("="))
+    return values
+
+
+def expand_word(word, values):
+    """词里的 $NAME / ${NAME} 换成 values 里的值，没有的原样留着。"""
+    for _ in range(MAX_DEPTH):      # 值里还会引用前面赋过的：M=/x; PY=$M/bin/python
+        word = VARIABLE.sub(lambda name: values.get(name[1], name[0]), word)
+    return word
+
+
 def runner_inner(base, rest):
     """`uv run [选项] <命令…>`、`wt run <名> <命令…>` 里被包的那段词；不是运行器、或后面没有命令返回 []。
     uv run 能直接吃脚本文件和 -m 模块，这两种补上 python，判定器就只用认一种形状。"""
@@ -279,9 +300,9 @@ def first_hit(cmd, leaf, depth=0, keep_path=False):
         if i >= len(words):
             continue
         base, rest = words[i].rsplit("/", 1)[-1], words[i + 1:]
-        if base in SHELLS:
-            script = next((rest[k + 1] for k, a in enumerate(rest[:-1]) if SHELL_C.fullmatch(a)), None)
-            hit = first_hit(script, leaf, depth + 1, keep_path) if script is not None else None
+        script = next((rest[k + 1] for k, a in enumerate(rest[:-1]) if SHELL_C.fullmatch(a)), None) if base in SHELLS else None
+        if script is not None:
+            hit = first_hit(script, leaf, depth + 1, keep_path)
         elif base == "eval":
             hit = first_hit(" ".join(rest), leaf, depth + 1, keep_path)
         else:
