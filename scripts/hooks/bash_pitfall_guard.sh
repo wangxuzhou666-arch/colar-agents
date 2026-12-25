@@ -240,16 +240,16 @@ if [ -z "$suggest" ]; then
       mem_hit=$(printf '%s' "$cmd" | python3 "$mem_checker" 2>/dev/null | head -n 1 || true)
       if [ -n "$mem_hit" ]; then
         IFS=$'\t' read -r mem_kind mem_reading mem_segment <<< "$mem_hit"
-        suggest="本机内存吃紧（${mem_reading}），先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ，也就是 …/heavy_slot.py admit --label <名> -- <原命令>；它前面的 cd、环境变量赋值和后面的管道、重定向、heredoc 都留在原位。admit 不占重任务槽，内存一缓就放行、一次只放一个。测试和检查会自动去工作机；别的命令只要只用到仓里的代码、不碰本机别的东西，在 -- 前面加 --anywhere 也能去，吃内存的活就这么派。多 worker 的 pytest（-n ≥2）用 heavy_slot.py run，不用 admit"
+        suggest="本机内存吃紧（${mem_reading}），先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ，也就是 …/heavy_slot.py admit --label <名> -- <原命令>；它前面的 cd、环境变量赋值和后面的管道、重定向、heredoc 都留在原位。admit 不占重任务槽，内存一缓就放行，只是不会几个一起放。测试和检查会自动去工作机；别的命令只要只用到仓里的代码、不碰本机别的东西，在 -- 前面加 --anywhere 也能去，吃内存的活就这么派。多 worker 的 pytest（-n ≥2）用 heavy_slot.py run，不用 admit"
         # 内联类只在危急级才拦；另一半看粗筛读到的压力，和判定器那次读数差一瞬只影响措辞
         if [ "$mem_kind" = cpu ]; then
-          suggest="本机 CPU 满了（${mem_reading}），这段测试 / 检查能去工作机跑，先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ；它前面的 cd、环境变量赋值和后面的管道、重定向都留在原位。它先去问工作机，约 30 秒没接下就在本机照常跑，日志和退出码一样从这里出来"
+          suggest="本机 CPU 满了（${mem_reading}），这段测试 / 检查能去工作机跑，先别直接起：${mem_segment} 。改法：只在这一段的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ；它前面的 cd、环境变量赋值和后面的管道、重定向都留在原位。它先去问工作机，约 30 秒没接下就两边一起等，本机已经有 5 个在跑时最多等约 10 分钟，日志和退出码一样从这里出来；等得久也别再起一份，前台超时会自动转到后台接着等"
         elif [ "$mem_kind" = suite ]; then
           suggest="整套测试先问工作机，别直接在本机起：${mem_segment} 。改法：只在这一段（在脚本里就改脚本里那一行：先单独一条命令改好，下一条再跑；写在同一条里，拦的时候看到的还是旧脚本）的命令词前面插入 python3 \$HOME/Desktop/colar-agents/scripts/heavy_slot.py admit --label <名> -- ；它前面的 cd、环境变量赋值和后面的管道、重定向都留在原位；外面要是还包着一层 heavy_slot.py 就去掉，包在外面看不出里面是测试，只能留在本机。工作机闲着就在那边跑，没接下就回本机排，日志和退出码一样从这里出来；等得久也别再起一份，前台超时会自动转到后台接着等。同一个脚本里只能在本机跑的那几行（比如读本机私有文件的），各自写 admit --here --why <原因> --"
         elif [ "$mem_kind" = inline ] || [ "$mem_pressure" = 4 ]; then
           suggest="${suggest}。现在是危急级：admit 等满也不会放行（退 75），别反复重试；能去工作机的它会自己派过去，去不了的先告诉 Colar。只是改几行文本就用 Edit / Write 工具，不用起进程"
         else
-          suggest="${suggest}。现在还没到危急级，只是错峰：通常 90 秒内放行，本机已经有好几个大任务在跑时最多等约 10 分钟；等得久也别再起一份，前台超时会自动转到后台接着等"
+          suggest="${suggest}。现在还没到危急级，只是错峰：通常 90 秒内放行，本机已经有 5 个在跑时最多等约 10 分钟；等得久也别再起一份，前台超时会自动转到后台接着等"
         fi
       fi
     fi

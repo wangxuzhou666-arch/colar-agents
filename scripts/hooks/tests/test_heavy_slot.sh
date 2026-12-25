@@ -46,6 +46,7 @@ wait_until() {  # wait_until <条件命令…>：最多等 LIMIT 秒
 wait_file() { wait_until [ -e "$1" ]; }
 has_text() { grep -Eq "$2" "$1" 2>/dev/null; }
 wait_text() { wait_until has_text "$1" "$2"; }            # wait_text <文件> <正则>
+never_waited() { ! has_text "$1" "等放行"; }              # never_waited <stderr 文件>：别改成要求它是空的，机器卡一下，放行时就会多说一句等了几秒
 is_queued() { grep -qs "\"label\": \"$2\"" "$HEAVY_SLOT_DIR/$1"/*.json; }
 wait_queued() { wait_until is_queued "$1" "$2"; }         # wait_queued <queue|admit-queue> <label>：票改名落位时已持锁，看到即已排上
 slot() { python3 "$SLOT" "$@"; }
@@ -187,7 +188,7 @@ normal
 out=$(printf 'from-stdin' | slot admit --label q -- sh -c 'echo "held=${HEAVY_SLOT_HELD:-none} $(cat)"; exit 3' 2>"$T/err"); rc=$?
 expect "admit 透传退出码（rc=${rc}）" [ "$rc" = 3 ]
 expect "admit 透传 stdin，且不冒充占了槽（out=${out}）" [ "$out" = "held=none from-stdin" ]
-expect "内存正常时 admit 不往 stderr 说话（$(cat "$T/err")）" [ ! -s "$T/err" ]
+expect "内存正常时 admit 不用等（$(cat "$T/err")）" never_waited "$T/err"
 err=$(slot admit -- /no/such/bin 2>&1); rc=$?
 expect "admit 起不来的命令退 127（rc=${rc}）" [ "$rc" = 127 ]
 err=$(slot admit --label q 2>&1); rc=$?
@@ -335,51 +336,44 @@ rank, _, pid = path.name.split("-")
 path.rename(path.with_name(f"{rank}-{time.time_ns() - seconds * 10 ** 9:020d}-{pid}"))
 PY
 }
-occupy() {  # occupy <名> <跑了多少秒>：在本机占一个位子，直到 release <名>
+occupy() {  # occupy <名>：在本机占一个位子，直到 release <名>
   start "$1" admit --label "$1" -- sh "$T/hold.sh" "$T/$1"
   wait_file "$T/$1.started"
-  backdate "$1" "$2"
 }
-goes_now() { slot admit --label now --wait-max $FOREVER -- true 2> "$T/now.err" & local pid=$!; wait_until is_gone $pid && [ ! -s "$T/now.err" ]; }
+goes_now() { slot admit --label now --wait-max $FOREVER -- true 2> "$T/now.err" & local pid=$!; wait_until is_gone $pid && never_waited "$T/now.err"; }
 is_gone() { ! kill -0 "$1" 2>/dev/null; }
 
-occupy p1 0; occupy p2 0
-expect "本机在跑的不到 3 个：马上放" goes_now
-occupy p3 0
+for name in p1 p2 p3 p4; do occupy $name; done
+expect "本机在跑的不到 5 个：马上放" goes_now
+readings "2 50 2 100"
+HEAVY_ADMIT_WAIT_MAX=0.4 HEAVY_CROWD_WAIT_MAX=$FOREVER start b1 admit --label b1 -- true
+expect "拦住它的只是内存：按平时的上限等" ends_with b1 0
+normal
+occupy p5
 got=$(status_json 'sorted(task["label"] for task in s["running"])')
-expect "status --json 列出本机在跑的（${got}）" [ "$got" = "['p1', 'p2', 'p3']" ]
+expect "status --json 列出本机在跑的（${got}）" [ "$got" = "['p1', 'p2', 'p3', 'p4', 'p5']" ]
+backdate p1 3600
 status=$(slot status 2>&1)
-expect "status 说本机在跑几个（${status}）" grep -q "本机在跑：3 个（.*p1 0 分钟" <<< "$status"
-HEAVY_REPORT=0 start b1 admit --label b1 --wait-max $FOREVER -- true
-expect "满 3 个、又有刚起的：新的先等着，说清在等什么" wait_text "$T/b1.err" "本机已经有 3 个在跑（p1、p2、p3），新的一次只放一个"
+expect "status 说本机在跑几个、各跑了多久（${status}）" grep -Eq "本机在跑：5 个（p1 6[0-9] 分钟、p2 " <<< "$status"
+HEAVY_REPORT=0 start b2 admit --label b2 --wait-max $FOREVER -- true
+expect "到 5 个（跑了一小时的也算）：新的先等着，说清在等什么" wait_text "$T/b2.err" "本机已经有 5 个在跑（p1、p2、p3、p4、p5），跑完一个再放"
 slot run --label straight -- true 2>/dev/null; rc=$?
 expect "拿槽的不等位子（rc=${rc}）" [ "$rc" = 0 ]
-backdate p1 61; backdate p2 61
-expect "还有一个刚起的：接着等" is_running b1
-backdate p3 61
-expect "刚起的那个跑满 60 秒了：放下一个" ends_with b1 0
-readings "2 50 2 100"
-HEAVY_ADMIT_WAIT_MAX=0.4 HEAVY_CROWD_WAIT_MAX=$FOREVER start b2 admit --label b2 -- true
-expect "在跑的满 3 个、但拦住它的只是内存：按平时的上限等" ends_with b2 0
-normal
+expect "一个都没跑完：接着等" is_running b2
+backdate p5 7201
+expect "跑了两小时以上的当常驻服务，不算" ends_with b2 0
+release p5
 
 HEAVY_REPORT=0 start c1 admit --label c1 --wait-max $FOREVER -- sh "$T/hold.sh" "$T/c1"
 HEAVY_REPORT=0 start c2 admit --label c2 --wait-max $FOREVER -- sh "$T/hold.sh" "$T/c2"
 wait_until eval '[ -e "$T/c1.started" ] || [ -e "$T/c2.started" ]'
 [ -e "$T/c1.started" ] && { goes=c1; waits=c2; } || { goes=c2; waits=c1; }
-expect "两个一起来：放了一个，另一个看到已经有 4 个" wait_text "$T/$waits.err" "本机已经有 4 个在跑"
-expect "两个一起来：另一个没起" [ ! -e "$T/$waits.started" ]
+expect "只剩一个位子、两个一起来：放了一个，另一个看到已经有 5 个" wait_text "$T/$waits.err" "本机已经有 5 个在跑"
+expect "只剩一个位子、两个一起来：另一个没起" [ ! -e "$T/$waits.started" ]
 release $goes
-expect "刚起的那个跑完了也放下一个" wait_file "$T/$waits.started"
-backdate $waits 61
-occupy p5 61
-HEAVY_REPORT=0 start d1 admit --label d1 --wait-max $FOREVER -- true
-expect "跑满 60 秒的到 5 个：一个都不放" wait_text "$T/d1.err" "本机已经有 5 个在跑.*，跑完一个再放"
-backdate p5 7201
-expect "跑了两小时以上的当常驻服务，不算" ends_with d1 0
+expect "跑完一个就放下一个" wait_file "$T/$waits.started"
 
-backdate p5 61
-err=$(HEAVY_ADMIT_WAIT_MAX=$FOREVER HEAVY_CROWD_WAIT_MAX=0.4 slot admit -- sh -c 'exit 4' 2>&1); rc=$?
+err=$(HEAVY_CROWD_WAIT_MAX=0.4 slot admit -- sh -c 'exit 4' 2>&1); rc=$?
 expect "挤的时候等满另一个上限：照常放行，喊出来（rc=${rc}，${err}）" grep -q "本机已经有 5 个在跑.*已等满 0s，照常放行" <<< "$err"
 expect "挤的时候等满照常放行：命令真的跑了（rc=${rc}）" [ "$rc" = 4 ]
 err=$(slot admit --wait-max 0.4 -- sh -c 'exit 4' 2>&1); rc=$?
@@ -394,23 +388,21 @@ expect "挤着的还没放" is_running e1
 
 # 放行的命令里面再走放行口：外面那层占着位子在等它
 out=$(slot admit --label outer --wait-max 0.4 -- sh -c 'echo $$; python3 "$1" admit --label inner -- sh -c "echo \$HEAVY_ADMITTED" 2> "$2/inner.err"' _ "$SLOT" "$T" 2>/dev/null)
-expect "里面的不等位子，也不排在外面那些后头（$(cat "$T/inner.err")）" [ ! -s "$T/inner.err" ]
+expect "里面的不等位子，也不排在外面那些后头（$(cat "$T/inner.err")）" never_waited "$T/inner.err"
 expect "里面的看得到外面那层的 pid（${out}）" [ "$(uniq -c <<< "$out" | awk '{print $1}')" = 2 ]
-release p5; release $waits
+release $waits
 expect "让出位子后，挤着的放行了" ends_with e1 0
-backdate p1 0
-release p2
-wait_until ends_with p2 0
+
 HEAVY_ADMITTED=outer start f1 admit --label f1 -- sh "$T/hold.sh" "$T/f1"
 wait_file "$T/f1.started"
-expect "里面的不另算：在跑的还是 2 个，新的马上放" goes_now
+expect "里面的不另算：在跑的还是 4 个，新的马上放" goes_now
 release f1
 
 # 占着槽的那个也算
 start g1 run --label g1 -- sh "$T/hold.sh" "$T/g1"
 wait_file "$T/g1.started"
 HEAVY_REPORT=0 start g2 admit --label g2 --wait-max $FOREVER -- true
-expect "占着槽的也算在跑的" wait_text "$T/g2.err" "本机已经有 3 个在跑（.*g1）"
+expect "占着槽的也算在跑的" wait_text "$T/g2.err" "本机已经有 5 个在跑（.*g1）"
 release g1
 expect "槽放开了就放" ends_with g2 0
 
@@ -419,20 +411,20 @@ start h1 admit --label h1 -- sh -c 'sh "$1/hold.sh" "$1/h1child" & exit 0' _ "$T
 wait_file "$T/h1child.started"
 expect "命令自己已经退出" ends_with h1 0
 HEAVY_REPORT=0 start h2 admit --label h2 --wait-max $FOREVER -- true
-expect "它留下的子进程还占着位子" wait_text "$T/h2.err" "本机已经有 3 个在跑（.*h1）"
+expect "它留下的子进程还占着位子" wait_text "$T/h2.err" "本机已经有 5 个在跑（.*h1）"
 release h1child
 expect "子进程也退出了就放" ends_with h2 0
 
 # 谁先走：会话在本机占得少的先走，不是先来先得
-CLAUDE_CODE_SESSION_ID=greedy occupy i1 0
+CLAUDE_CODE_SESSION_ID=greedy occupy i1
 CLAUDE_CODE_SESSION_ID=greedy HEAVY_REPORT=0 start i2 admit --label i2 --wait-max $FOREVER -- sh "$T/hold.sh" "$T/i2"
-wait_text "$T/i2.err" "本机已经有 3 个在跑"
+wait_text "$T/i2.err" "本机已经有 5 个在跑"
 CLAUDE_CODE_SESSION_ID=modest HEAVY_REPORT=0 start i3 admit --label i3 --wait-max $FOREVER -- sh "$T/hold.sh" "$T/i3"
-wait_text "$T/i3.err" "本机已经有 3 个在跑"
-release p3
+wait_text "$T/i3.err" "本机已经有 5 个在跑"
+release p4
 expect "没占位子的会话后来却先走" wait_file "$T/i3.started"
 expect "占着位子的会话先来却还等着" [ ! -e "$T/i2.started" ]
-for name in p1 i1 i2 i3; do release $name; done
+for name in p1 p2 p3 i1 i2 i3; do release $name; done
 wait
 
 # 里面去排重任务槽的：外面那层只是在等它，一个任务只算一次

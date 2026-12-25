@@ -240,14 +240,15 @@ MUTANTS = [
     Mutant("放行的命令不带标记", SLOT, "        os.environ.setdefault(ADMITTED_ENV, str(os.getpid()))\n", "", "环境里带着自己的 pid"),
     Mutant("再跑的命令不带标记", SLOT, "env={ADMITTED_ENV: str(os.getpid()), **os.environ}, ", "", "但占一个位子"),
     # 本机同时跑几个
-    Mutant("不限同时几个", SLOT, "    if len(running) < RELAXED_MAX or not (has_fresh or big_count >= BIG_MAX):", "    if True:", "新的先等着", SLOT_TESTS),
-    Mutant("不看刚起的", SLOT, "    has_fresh = big_count < len(running)\n", "    has_fresh = False\n", "新的先等着", SLOT_TESTS),
-    Mutant("大任务不封顶", SLOT, "not (has_fresh or big_count >= BIG_MAX)", "not has_fresh", "一个都不放", SLOT_TESTS),
-    Mutant("没几个的时候也等", SLOT, "    if len(running) < RELAXED_MAX or not (", "    if not (", "不到 3 个：马上放", SLOT_TESTS),
+    Mutant("不限同时几个", SLOT, "    if len(running) < RUNNING_MAX:", "    if True:", "新的先等着", SLOT_TESTS),
+    Mutant("多放一个", SLOT, "RUNNING_MAX = 5 ", "RUNNING_MAX = 6 ", "新的先等着", SLOT_TESTS),
+    Mutant("少放一个", SLOT, "RUNNING_MAX = 5 ", "RUNNING_MAX = 4 ", "不到 5 个：马上放", SLOT_TESTS),
     Mutant("常驻服务一直算", SLOT, "[task for task in tasks if task.seconds < SERVICE_AFTER_SEC]", "tasks", "当常驻服务", SLOT_TESTS),
+    Mutant("跑满一分钟就不算", SLOT, "SERVICE_AFTER_SEC = 2 * 3600 ", "SERVICE_AFTER_SEC = 60 ", "新的先等着", SLOT_TESTS),
     Mutant("占着槽的不算", SLOT, "    if holder:\n        tasks.append", "    if False:\n        tasks.append", "占着槽的也算在跑的", SLOT_TESTS),
     Mutant("里面的也另算一个", SLOT, 'if not place.get("inside") and str(', "if str(", "里面的不另算", SLOT_TESTS),
-    Mutant("里面拿到槽的算成两个", SLOT, "for task in (holder, *map(", "for task in (*map(", "只算槽里那个", SLOT_TESTS),
+    Mutant("里面拿到槽的算成两个", SLOT, '(holder, *map(read_json, live_tickets(directory / "queue", None)))', 'map(read_json, live_tickets(directory / "queue", None))',
+           "只算槽里那个", SLOT_TESTS),
     Mutant("里面在排槽的，外面那层也算", SLOT, '(holder, *map(read_json, live_tickets(directory / "queue", None)))', "(holder,)", "外面那层不算在跑", SLOT_TESTS),
     Mutant("里面的也等位子", SLOT, "(None if inside else crowd_refusal(", "(crowd_refusal(", "里面的不等位子", SLOT_TESTS),
     Mutant("里面的排在外面那些后头", SLOT, 'return is_crowded and not ticket.get("inside"), ', "return is_crowded, ", "里面的不等位子", SLOT_TESTS),
@@ -255,8 +256,7 @@ MUTANTS = [
     Mutant("不看会话占了几个", SLOT, 'held[ticket.get("session", "")], path.name', "0, path.name", "占着位子的会话先来却还等着", SLOT_TESTS),
     Mutant("等满了也要排到最前", SLOT, "if (ahead == 0 or has_expired) and try_lock", "if ahead == 0 and try_lock", "被挂起了", SLOT_TESTS),
     Mutant("挤的时候也按平时的上限", SLOT, "crowd_wait_max if is_crowded else wait_max", "wait_max", "挤的时候", SLOT_TESTS),
-    Mutant("满 3 个就按挤的上限", SLOT, "is_crowded = not inside and crowd_refusal(running) is not None", "is_crowded = not inside and len(running) >= RELAXED_MAX",
-           "拦住它的只是内存", SLOT_TESTS),
+    Mutant("内存拦着的也按挤的上限", SLOT, "is_crowded = not inside and crowd_refusal(running) is not None", "is_crowded = not inside", "拦住它的只是内存", SLOT_TESTS),
     Mutant("--wait-max 只管平时", SLOT, '"crowd_wait_max": wait_max}\n', '"crowd_wait_max": 5}\n', "--wait-max 写了就按它", SLOT_TESTS),
     Mutant("命令一退出就让出位子", SLOT, "os.set_inheritable(place.fd, True)", "os.set_inheritable(place.fd, False)", "它留下的子进程还占着位子", SLOT_TESTS),
     Mutant("status 不列在跑的", SLOT, "[task._asdict() for task in running_here(directory)]", "[]", "列出本机在跑的", SLOT_TESTS),
@@ -275,7 +275,9 @@ def run_suite(mutant: Optional[Mutant], tests: str) -> Tuple[int, list]:
             source = (root / mutant.target).read_text(encoding="utf-8")
             found = source.count(mutant.old)
             assert found == 1, f"{mutant.name}：要改的那段代码应该刚好一处，实有 {found} 处，变异清单没跟上"
-            (root / mutant.target).write_text(source.replace(mutant.old, mutant.new), encoding="utf-8")
+            source = source.replace(mutant.old, mutant.new)
+            compile(source, mutant.name, "exec")       # 改完连语法都过不了的，什么用例都会红，证明不了东西
+            (root / mutant.target).write_text(source, encoding="utf-8")
         done = subprocess.run(["bash", str(TESTS / tests)], env={**os.environ, "SCRIPTS": str(root), "SLOT": str(root / SLOT)},
                               capture_output=True, text=True, errors="replace", check=False)
     return done.returncode, re.findall(r"^FAIL: (.*)$", done.stdout, flags=re.M)

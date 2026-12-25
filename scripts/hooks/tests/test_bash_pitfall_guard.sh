@@ -51,10 +51,10 @@ if raw:
 }
 
 expect_deny() {
-  # $1 标签 · $2 命令串 · $3 reason 必含的片段（把 deny 钉到具体哪条规则，防止"被别的规则顺手拦下"冒充通过）· $4 可选 cwd
+  # $1 标签 · $2 命令串 · $3 reason 必含的片段（把 deny 钉到具体哪条规则，防止"被别的规则顺手拦下"冒充通过；空的什么都匹配得上，算失败）· $4 可选 cwd
   local out
   out=$(run_guard "$2" "${4:-}")
-  if printf '%s' "$out" | grep -q '^deny: ' && printf '%s' "$out" | grep -qF -- "$3"; then
+  if [ -n "$3" ] && printf '%s' "$out" | grep -q '^deny: ' && printf '%s' "$out" | grep -qF -- "$3"; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
@@ -391,7 +391,7 @@ expect_deny  "R10 /usr/bin/time 包着"           "/usr/bin/time -l pytest -n 4"
 #   guard 去掉粗筛 → 「正常时不起判定器」红；
 #   危急级提示的条件恒假 → 「危急级提示」「内联被拦时指向 Edit / Write」红；只去掉看种类的那半 → 「两次读数之间升到危急」红；
 #     只去掉看压力的那半 → 「危急级提示」两条红；
-#   heavy_slot 的 HEAVY_ADMIT_WAIT_MAX 默认值改了而提示没跟着改 → 「警告级提示说清最多等多久」红。
+#   heavy_slot 的 RUNNING_MAX 或两个等待上限改了而提示没跟着改 → 「警告级提示说清等多久」「CPU 满：提示说清等多久」红。
 WARN="2 50 3 100" LOW_FREE="1 19 3 100" CRITICAL="4 8 7 100"
 SLOT_PY='python3 $HOME/Desktop/colar-agents/scripts/heavy_slot.py'
 # 每行：该被点名的那一段 ⇥ 整条命令。前七条是两次整机压垮的原文形态
@@ -530,7 +530,7 @@ expect_deny  "R11 提示带当前读数"                   "python3 x.py"      "
 admit_waits=$(env -u HEAVY_ADMIT_WAIT_MAX -u HEAVY_CROWD_WAIT_MAX -u HEAVY_SLOT_HELD python3 -B -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import heavy_slot
-heavy_slot.wait_for_admission = lambda **asked: print("通常 %d 秒内放行，本机已经有好几个大任务在跑时最多等约 %d 分钟" % (asked["wait_max"], asked["crowd_wait_max"] / 60))
+heavy_slot.wait_for_admission = lambda **asked: print("通常 %d 秒内放行，本机已经有 %d 个在跑时最多等约 %d 分钟" % (asked["wait_max"], heavy_slot.RUNNING_MAX, asked["crowd_wait_max"] / 60))
 heavy_slot.exec_command = lambda command: 0
 heavy_slot.main(["admit", "--", "true"])' "$(cd "$(dirname "$GUARD")/.." && pwd)")
 expect_deny  "R11 警告级提示说清等多久"             "python3 x.py"      "$admit_waits"
@@ -551,6 +551,7 @@ mem "1 50 2 100 97"
 expect_deny  "R11 CPU 满：测试去工作机"             "pytest -q tests/test_a.py"  "能去工作机跑，先别直接起：pytest -q tests/test_a.py"
 expect_deny  "R11 CPU 满：提示带读数"               "pytest -q tests"   "本机 CPU 满了（CPU 97%）"
 expect_deny  "R11 CPU 满：提示给出能直接套用的改法" "pytest -q tests"   "$SLOT_PY admit --label <名> -- "
+expect_deny  "R11 CPU 满：提示说清等多久"           "pytest -q tests"   "${admit_waits#*，}"
 expect_deny  "R11 CPU 满：cd 之后、带重定向的也认"  "cd / && python3 -m pytest -q tests 2>&1 | tail -5"  "先别直接起：python3 -m pytest -q tests"
 expect_allow "R11 CPU 满：别的脚本照常"             "python3 x.py"
 # guard 里的名字粗筛不许比 worker_route 认的窄：它认的工具逐个来一遍

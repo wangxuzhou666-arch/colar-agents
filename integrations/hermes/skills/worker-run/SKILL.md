@@ -43,7 +43,7 @@ python3 ~/Desktop/colar-agents/scripts/heavy_slot.py run --label <名字> -- <�
   - 整套 pytest（没点名文件、没用 `-k` 挑）：总是先问工作机，最多等 5 分钟，没接下再两边一起等。环境里装了 pytest-xdist 就在那边开 8 路跑。
   - 其他 pytest、而 Mac 上还有别的在跑，或者 Mac 的 CPU 满了（≥ 85%）：先问工作机，约 30 秒没接下再两边一起等。
   - 其余的 Mac 能起就直接在 Mac 起，要排队就两边一起排。
-- Mac 上同时跑的到了 3 个，新的就一个一个放；大任务到了 5 个就等跑完一个。最多等约 10 分钟，等不到照常放行。等的时候别再起一份。
+- Mac 上同时跑的到了 5 个，新的就等跑完一个。最多等约 10 分钟，等不到照常放行。等的时候别再起一份。
 - 整套 pytest 直接敲、或者写在临时脚本里直接跑，会被 hook 拦下来，提示里就是改法：`admit` 写在脚本里 pytest 那一行前面，不要包在脚本外面。
 - 公认的测试和检查自动两边排：pytest、unittest、`vitest run`、jest、`node --test`、`tsx --test`、`tsc --noEmit`、eslint、`ruff check`、
   mypy、pyright。写在 `npm test`、`uv run`、`bash -c` 里面的也认得，只有 pytest 例外：直接写，套在 `bash -c` 或脚本里就只在 Mac 排。
