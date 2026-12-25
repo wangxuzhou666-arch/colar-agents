@@ -37,7 +37,9 @@
       在等它，让它也去等位子，几个这样的凑在一起就互相等死。它里面去排重任务槽的，外面那层不算在跑。
     · 等满上限：压力等级 4（危急）就不放行，走 --fail-exit；否则照常放行并在 stderr 喊出来，间隔照守。上限分两种：
       因为在跑的太多而不放时是 HEAVY_CROWD_WAIT_MAX（600 秒），得等得到一个跑完；其余是 HEAVY_ADMIT_WAIT_MAX（90 秒），
-      要的只是错峰，调大换不来更多保护（放行后涨不涨它看不见，真失控的进程由 mem_watchdog 处理），只会让内存一直偏紧时所有会话停工。
+      只数不挤的时间：把挤着的也算进去，等过 90 秒的在位子一空时就全算等满了，不看先后也不看内存；每挤一次又重新等满 90 秒也不行，
+      内存一直警告时每个空位都要白放一阵。两段加起来不超过两个上限里大的那个。
+      90 秒要的只是错峰，调大换不来更多保护（放行后涨不涨它看不见，真失控的进程由 mem_watchdog 处理），只会让内存一直偏紧时所有会话停工。
       会话里前台等过了 Bash 工具的超时，命令会自动转到后台接着等，不会丢。改 RUNNING_MAX 或这两个上限，要同步改
       bash_pitfall_guard 规则 11 的提示和 worker-run 的 SKILL.md。
 
@@ -491,6 +493,7 @@ def wait_for_admission(*, label: str, wait_max: float, crowd_wait_max: float, co
     lock_fd = os.open(directory / "admit.lock", os.O_RDWR | os.O_CREAT, 0o644)
     ticket = Ticket(directory / "admit-queue", "adhoc", label, os.getpid(), command, inside=inside)
     last_report = None
+    waited = crowded_sec = 0.0                  # 排了多久；其中多久是因为太挤
     try:
         while True:
             job = bid.poll() if bid else None
@@ -498,7 +501,9 @@ def wait_for_admission(*, label: str, wait_max: float, crowd_wait_max: float, co
                 return job, None
             running = running_here(directory)
             is_crowded = not inside and crowd_refusal(running) is not None
-            waited, patience = age_of(ticket.path), crowd_wait_max if is_crowded else wait_max
+            waited, before = age_of(ticket.path), waited
+            crowded_sec += (waited - before) * is_crowded
+            patience = crowd_wait_max if is_crowded else max(wait_max, min(crowded_sec + wait_max, crowd_wait_max))
             has_expired = waited >= patience
             ahead = count_ahead(directory / "admit-queue", ticket.path, running)
             wait_on = f"前面还有 {ahead} 个在等放行"

@@ -393,6 +393,26 @@ expect "里面的看得到外面那层的 pid（${out}）" [ "$(uniq -c <<< "$ou
 release $waits
 expect "让出位子后，挤着的放行了" ends_with e1 0
 
+# 等多久算等满。换掉时钟，把 admit 原样跑一遍：不花真实时间，机器卡几秒也不影响。内存一直在警告，所以放行的那一秒就是等满的那一秒
+admitted_at() {  # admitted_at <平时的上限> <挤的上限> [哪几段时间挤，如 0-120,150-200]
+  HEAVY_ADMIT_WAIT_MAX=$1 HEAVY_CROWD_WAIT_MAX=$2 HEAVY_POLL=1 python3 -B -c "import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+import heavy_slot
+now, crowded = [0.0], [tuple(map(int, span.split('-'))) for span in sys.argv[2].split(',') if span]
+heavy_slot.age_of = lambda path: now[0]
+heavy_slot.time.sleep = lambda seconds: now.append(now.pop() + seconds)
+heavy_slot.running_here = lambda directory: [heavy_slot.Running('x', '', 0)] * (5 if any(start <= now[0] < end for start, end in crowded) else 4)
+heavy_slot.exec_command = lambda command: print(round(now[0])) or 0
+heavy_slot.main(['admit', '--', 'true'])" "$SLOT" "${3:-}" 2>/dev/null
+}
+readings "2 50 2 100"
+at=$(admitted_at 90 600); expect "没挤过：等满 90 秒（第 ${at} 秒放）" [ "$at" = 90 ]
+at=$(admitted_at 90 600 0-120); expect "挤着等的不算进平时的上限（挤到 120 秒，第 ${at} 秒放）" [ "$at" = 209 ]
+at=$(admitted_at 90 600 0-120,150-200); expect "又挤了一阵也不重新等满（第 ${at} 秒放）" [ "$at" = 259 ]
+at=$(admitted_at 90 600 0-550); expect "两段加起来不超过挤的上限（挤到 550 秒，第 ${at} 秒放）" [ "$at" = 600 ]
+at=$(admitted_at 900 600); expect "没挤过的不受挤的上限限制（第 ${at} 秒放）" [ "$at" = 900 ]
+normal
+
 HEAVY_ADMITTED=outer start f1 admit --label f1 -- sh "$T/hold.sh" "$T/f1"
 wait_file "$T/f1.started"
 expect "里面的不另算：在跑的还是 4 个，新的马上放" goes_now
