@@ -213,15 +213,22 @@ def read_readings() -> Readings:
 
 
 def cpu_ticks() -> Optional[tuple[int, int]]:
-    """开机以来所有核的 (忙, 总) 计数；读不到返回 None。macOS 没有对应的 sysctl，直接问内核。"""
-    host_cpu_load_info, states = 3, 4       # 依次是 user / system / idle / nice
-    ticks, count = (ctypes.c_uint32 * states)(), ctypes.c_uint32(states)
+    """开机以来所有核的 (忙, 总) 计数；读不到返回 None。macOS 没有对应的 sysctl，直接问内核。
+    逐核问了自己加，不用现成的合计（host_statistics）：那个查得勤了会给一秒内的旧值，几个会话赶在一起查时，隔半秒读到的是同一份。"""
+    cpu_load_info, states, idle = 2, 4, 2       # 每个核四个数，依次是 user / system / idle / nice
+    cores, size, ticks = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.POINTER(ctypes.c_uint32)()
     try:
         libc = ctypes.CDLL(None)
-        failed = libc.host_statistics(libc.mach_host_self(), host_cpu_load_info, ctypes.byref(ticks), ctypes.byref(count))
+        failed = libc.host_processor_info(libc.mach_host_self(), cpu_load_info,
+                                          ctypes.byref(cores), ctypes.byref(ticks), ctypes.byref(size))
     except (OSError, AttributeError):
         return None
-    return None if failed else (sum(ticks) - ticks[2], sum(ticks))
+    if failed:
+        return None
+    counts = ticks[:size.value]
+    this_task = ctypes.c_uint32.in_dll(libc, "mach_task_self_")
+    libc.vm_deallocate(this_task, ticks, ctypes.c_size_t(size.value * ctypes.sizeof(ctypes.c_uint32)))      # 每问一次内核就新分一页，要还
+    return sum(counts) - sum(counts[idle::states]), sum(counts)
 
 
 def read_cpu_pct() -> Optional[float]:

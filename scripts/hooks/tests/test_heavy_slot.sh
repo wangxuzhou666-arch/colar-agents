@@ -9,8 +9,9 @@
 #   admit 的锁 fd 改成可继承且 exec 前不关 →「第一个还在跑时后来的就能放行」红；seconds_until_settled 恒返回 0 → 各条「隔开」红；
 #   去掉 ahead == 0 →「先来的先放行」红；去掉危急分支 →「危急级等满不放行」红；去掉 has_expired 的插队 →「等满的不必排到最前」红；
 #   cmd_admit 不看 HEAVY_SLOT_HELD →「已在槽内」红；admit 的默认等待上限 / 默认间隔改成别的数 →「默认值」两条红；
-#   collect_status 的 held 恒真 / queue 倒序 / memory_refusal 恒 None / holder_alive 恒真 →「status --json」各条红。
-# 全部读数走 HEAVY_SLOT_FAKE_FILE，不看本机真实内存；槽目录在临时目录，不碰 ~/.cache/heavy-slot。
+#   collect_status 的 held 恒真 / queue 倒序 / memory_refusal 恒 None / holder_alive 恒真 →「status --json」各条红；
+#   cpu_ticks 改回问合计的 host_statistics →「次次是新读数」红；少加一个核、空闲取错格、忙闲对调 →「对得上系统的合计」红（第 11 节，只在 macOS 上测）。
+# 除了第 11 节，读数全走 HEAVY_SLOT_FAKE_FILE，不看本机真实内存；槽目录在临时目录，不碰 ~/.cache/heavy-slot。
 #
 # 时序纪律（机器忙的时候起一个 python 就可能要好几秒，靠 sleep 余量成立的断言会偶发假红）：
 #   · 占着不放的一方一律用 hold.sh，由测试在断言做完之后 release，不许写成「它 sleep N 秒，断言赶在 N 秒内做完」；
@@ -459,6 +460,24 @@ expect "在跑的不多时：里面后来的还隔着" is_running j2
 stamp_record 0
 expect "在跑的不多时：里面的随后也走" ends_with j2 0
 wait
+
+# ── 11. CPU 计数 ──
+# 真的问内核，只有 macOS 有这个接口。对不对拿系统现成的合计来比：它会旧上一秒，和开机以来的累计比可以忽略；它只有 32 位，按绕回算差
+if [ "$(uname)" = Darwin ]; then
+  read -r stale gap <<< "$(python3 -B -c "import ctypes, os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+import heavy_slot
+seen = []
+for _ in range(30):
+    seen.append(heavy_slot.cpu_ticks())
+    time.sleep(0.05)
+libc, whole, size = ctypes.CDLL(None), (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
+libc.host_statistics(libc.mach_host_self(), 3, ctypes.byref(whole), ctypes.byref(size))
+gaps = [abs((ours - theirs + 2 ** 31) % 2 ** 32 - 2 ** 31) / ours for ours, theirs in zip(seen[-1], (sum(whole) - whole[2], sum(whole)))]
+print(sum(before == after for before, after in zip(seen, seen[1:])), round(1000 * max(gaps)))" "$SLOT")"
+  expect "连着问也次次是新读数（和上一次一样的有 ${stale} 次）" [ "${stale:-30}" -le 3 ]
+  expect "忙的和总的都对得上系统的合计（差千分之 ${gap}）" [ "${gap:-1000}" -le 10 ]
+fi
 
 echo "heavy_slot: $pass 通过, $fail 失败"
 [ "$fail" -eq 0 ]
