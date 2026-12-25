@@ -5,11 +5,13 @@
 跑法：python3 scripts/hooks/tests/heavy_slot_worker_mutants.py [-j 并行数] [名字里的关键字]
 每条要跑一遍整份测试（几十秒）。并行数默认 2，别在本机往上加；人多手杂的时候派去工作机跑：
   python3 scripts/worker_run.py run --mem 6G -- python3 scripts/hooks/tests/heavy_slot_worker_mutants.py -j 12
+名字里带「CPU 计数」的只能在 Mac 上验，别处自动跳过：改了 cpu_ticks 就在本机带这个关键字跑一次。
 改坏的是临时目录里的副本。退出码：有变异没转红、转红的不是预期用例、或原样副本不绿 → 1。
 没清单可跟的旧变异（槽的排队、内存判据）记在 test_heavy_slot.sh 文件头。
 """
 import argparse
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -32,6 +34,7 @@ class Mutant(NamedTuple):
     new: str
     expected_red: str       # 用例标签里的片段
     tests: str = WORKER_TESTS
+    only_on: str = ""       # 对应的用例只在这个系统上跑
 
 
 MUTANTS = [
@@ -240,26 +243,38 @@ MUTANTS = [
     Mutant("放行的命令不带标记", SLOT, "        os.environ.setdefault(ADMITTED_ENV, str(os.getpid()))\n", "", "环境里带着自己的 pid"),
     Mutant("再跑的命令不带标记", SLOT, "env={ADMITTED_ENV: str(os.getpid()), **os.environ}, ", "", "但占一个位子"),
     # 本机同时跑几个
-    Mutant("不限同时几个", SLOT, "    if len(running) < RELAXED_MAX or not (has_fresh or big_count >= BIG_MAX):", "    if True:", "新的先等着", SLOT_TESTS),
-    Mutant("不看刚起的", SLOT, "    has_fresh = big_count < len(running)\n", "    has_fresh = False\n", "新的先等着", SLOT_TESTS),
-    Mutant("大任务不封顶", SLOT, "not (has_fresh or big_count >= BIG_MAX)", "not has_fresh", "一个都不放", SLOT_TESTS),
-    Mutant("没几个的时候也等", SLOT, "    if len(running) < RELAXED_MAX or not (", "    if not (", "不到 3 个：马上放", SLOT_TESTS),
+    Mutant("不限同时几个", SLOT, "    if len(running) < RUNNING_MAX:", "    if True:", "新的先等着", SLOT_TESTS),
+    Mutant("多放一个", SLOT, "RUNNING_MAX = 5 ", "RUNNING_MAX = 6 ", "新的先等着", SLOT_TESTS),
+    Mutant("少放一个", SLOT, "RUNNING_MAX = 5 ", "RUNNING_MAX = 4 ", "不到 5 个：马上放", SLOT_TESTS),
     Mutant("常驻服务一直算", SLOT, "[task for task in tasks if task.seconds < SERVICE_AFTER_SEC]", "tasks", "当常驻服务", SLOT_TESTS),
+    Mutant("跑满一分钟就不算", SLOT, "SERVICE_AFTER_SEC = 2 * 3600 ", "SERVICE_AFTER_SEC = 60 ", "新的先等着", SLOT_TESTS),
     Mutant("占着槽的不算", SLOT, "    if holder:\n        tasks.append", "    if False:\n        tasks.append", "占着槽的也算在跑的", SLOT_TESTS),
     Mutant("里面的也另算一个", SLOT, 'if not place.get("inside") and str(', "if str(", "里面的不另算", SLOT_TESTS),
-    Mutant("里面拿到槽的算成两个", SLOT, "for task in (holder, *map(", "for task in (*map(", "只算槽里那个", SLOT_TESTS),
+    Mutant("里面拿到槽的算成两个", SLOT, '(holder, *map(read_json, live_tickets(directory / "queue", None)))', 'map(read_json, live_tickets(directory / "queue", None))',
+           "只算槽里那个", SLOT_TESTS),
     Mutant("里面在排槽的，外面那层也算", SLOT, '(holder, *map(read_json, live_tickets(directory / "queue", None)))', "(holder,)", "外面那层不算在跑", SLOT_TESTS),
     Mutant("里面的也等位子", SLOT, "(None if inside else crowd_refusal(", "(crowd_refusal(", "里面的不等位子", SLOT_TESTS),
     Mutant("里面的排在外面那些后头", SLOT, 'return is_crowded and not ticket.get("inside"), ', "return is_crowded, ", "里面的不等位子", SLOT_TESTS),
     Mutant("里面的什么时候都先走", SLOT, 'return is_crowded and not ticket.get("inside"), ', 'return not ticket.get("inside"), ', "外面先来的先走", SLOT_TESTS),
     Mutant("不看会话占了几个", SLOT, 'held[ticket.get("session", "")], path.name', "0, path.name", "占着位子的会话先来却还等着", SLOT_TESTS),
     Mutant("等满了也要排到最前", SLOT, "if (ahead == 0 or has_expired) and try_lock", "if ahead == 0 and try_lock", "被挂起了", SLOT_TESTS),
-    Mutant("挤的时候也按平时的上限", SLOT, "crowd_wait_max if is_crowded else wait_max", "wait_max", "挤的时候", SLOT_TESTS),
-    Mutant("满 3 个就按挤的上限", SLOT, "is_crowded = not inside and crowd_refusal(running) is not None", "is_crowded = not inside and len(running) >= RELAXED_MAX",
-           "拦住它的只是内存", SLOT_TESTS),
+    Mutant("挤的时候也按平时的上限", SLOT, "crowd_wait_max if is_crowded else max(wait_max, min(crowded_sec + wait_max, crowd_wait_max))", "wait_max", "挤的时候", SLOT_TESTS),
+    Mutant("挤着等的也算进平时的上限", SLOT, "crowded_sec += (waited - before) * is_crowded", "pass", "挤着等的不算进平时的上限", SLOT_TESTS),
+    Mutant("每挤一次就重新等满", SLOT, "crowded_sec += (waited - before) * is_crowded", "crowded_sec = waited if is_crowded else crowded_sec", "也不重新等满", SLOT_TESTS),
+    Mutant("两段加起来不封顶", SLOT, "min(crowded_sec + wait_max, crowd_wait_max)", "crowded_sec + wait_max", "两段加起来不超过", SLOT_TESTS),
+    Mutant("没挤过的也被挤的上限截住", SLOT, "max(wait_max, min(crowded_sec + wait_max, crowd_wait_max))", "min(crowded_sec + wait_max, crowd_wait_max)",
+           "不受挤的上限限制", SLOT_TESTS),
+    Mutant("内存拦着的也按挤的上限", SLOT, "is_crowded = not inside and crowd_refusal(running) is not None", "is_crowded = not inside", "拦住它的只是内存", SLOT_TESTS),
     Mutant("--wait-max 只管平时", SLOT, '"crowd_wait_max": wait_max}\n', '"crowd_wait_max": 5}\n', "--wait-max 写了就按它", SLOT_TESTS),
     Mutant("命令一退出就让出位子", SLOT, "os.set_inheritable(place.fd, True)", "os.set_inheritable(place.fd, False)", "它留下的子进程还占着位子", SLOT_TESTS),
     Mutant("status 不列在跑的", SLOT, "[task._asdict() for task in running_here(directory)]", "[]", "列出本机在跑的", SLOT_TESTS),
+    # 问内核要 CPU 计数
+    Mutant("CPU 计数改回问合计", SLOT, "    counts = ticks[:size.value]\n",
+           "    counts, four = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)\n"
+           "    libc.host_statistics(libc.mach_host_self(), 3, ctypes.byref(counts), ctypes.byref(four))\n",
+           "次次是新读数", SLOT_TESTS, "Darwin"),
+    Mutant("CPU 计数少加一个核", SLOT, "counts = ticks[:size.value]", "counts = ticks[states:size.value]", "对得上系统的合计", SLOT_TESTS, "Darwin"),
+    Mutant("CPU 计数空闲取错格", SLOT, "cpu_load_info, states, idle = 2, 4, 2 ", "cpu_load_info, states, idle = 2, 4, 3 ", "对得上系统的合计", SLOT_TESTS, "Darwin"),
 ]
 
 
@@ -275,7 +290,9 @@ def run_suite(mutant: Optional[Mutant], tests: str) -> Tuple[int, list]:
             source = (root / mutant.target).read_text(encoding="utf-8")
             found = source.count(mutant.old)
             assert found == 1, f"{mutant.name}：要改的那段代码应该刚好一处，实有 {found} 处，变异清单没跟上"
-            (root / mutant.target).write_text(source.replace(mutant.old, mutant.new), encoding="utf-8")
+            source = source.replace(mutant.old, mutant.new)
+            compile(source, mutant.name, "exec")       # 改完连语法都过不了的，什么用例都会红，证明不了东西
+            (root / mutant.target).write_text(source, encoding="utf-8")
         done = subprocess.run(["bash", str(TESTS / tests)], env={**os.environ, "SCRIPTS": str(root), "SLOT": str(root / SLOT)},
                               capture_output=True, text=True, errors="replace", check=False)
     return done.returncode, re.findall(r"^FAIL: (.*)$", done.stdout, flags=re.M)
@@ -286,7 +303,8 @@ def main() -> int:
     parser.add_argument("-j", type=int, default=2, dest="jobs")
     parser.add_argument("keyword", nargs="?", default="")
     args = parser.parse_args()
-    selected = [None, None, *(mutant for mutant in MUTANTS if args.keyword in mutant.name)]
+    named = [mutant for mutant in MUTANTS if args.keyword in mutant.name]
+    selected = [None, None, *(mutant for mutant in named if mutant.only_on in ("", platform.system()))]
     tests = [WORKER_TESTS, SLOT_TESTS, *(mutant.tests for mutant in selected[2:])]
     problems = 0
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -295,7 +313,7 @@ def main() -> int:
             problems += not is_expected
             labels = "；".join(label[:40] for label in red[:4]) + (f" 等 {len(red)} 条" if len(red) > 4 else "")
             print(f"{'符合' if is_expected else '不符合!'}  {mutant.name if mutant else '原样副本'} → {labels or '全绿'}", flush=True)
-    print(f"{len(selected) - 2} 条变异，{problems} 处不符合预期")
+    print(f"{len(selected) - 2} 条变异，{problems} 处不符合预期，{len(named) + 2 - len(selected)} 条这台机器上验不了，跳过")
     return 1 if problems else 0
 
 

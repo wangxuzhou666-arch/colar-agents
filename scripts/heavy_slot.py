@@ -28,8 +28,8 @@
     · 内存判据是同一个 memory_refusal；另外两次放行至少隔 HEAVY_ADMIT_SETTLE 秒，让上一个被放行的命令先把内存占用显出来——
       否则内存缓下来的那一刻，所有等待者看到的都是同一份「正常」读数，会一拥而上。
     · 本机同时跑几个：放行的命令在 running/ 下占一个位子（机制同排队的票，fd 可继承，命令和它的子进程都退出了才让出来），
-      占着槽的那个也算。不到 RELAXED_MAX 个照常放；满了就一次只放一个新的，等它跑完或跑满 BIG_AFTER_SEC 秒再放下一个，
-      跑满这么久的到了 BIG_MAX 个就不再放。不按总数一刀切：多数命令几秒就完，一刀切会让它们全排在几个长任务后面，总共反而更慢。
+      占着槽的那个也算。到了 RUNNING_MAX 个就等跑完一个。不用「新的一个一个放」「CPU 满了就少放」「压到 4 个」：排队都更久，
+      5 个一起跑没有互相拖垮的话，全部跑完也更晚。5 个在跑时内存老报警，先把 HEAVY_ADMIT_SETTLE 调大，再考虑压这个数。
       run / acquire / deploy 不等位子：槽本身已经保证它们只有一个。
     · 等待者在 admit-queue/ 下各有一张票，谁先走见 count_ahead。「判定 + 记下放行时刻 + 占位子」由 admit.lock 串行化；
       这把锁和等待的票 fd 都不可继承——被包命令一旦带着这把锁，放行口就退化成又一个独占槽。
@@ -37,8 +37,11 @@
       在等它，让它也去等位子，几个这样的凑在一起就互相等死。它里面去排重任务槽的，外面那层不算在跑。
     · 等满上限：压力等级 4（危急）就不放行，走 --fail-exit；否则照常放行并在 stderr 喊出来，间隔照守。上限分两种：
       因为在跑的太多而不放时是 HEAVY_CROWD_WAIT_MAX（600 秒），得等得到一个跑完；其余是 HEAVY_ADMIT_WAIT_MAX（90 秒），
-      要的只是错峰，调大换不来更多保护（放行后涨不涨它看不见，真失控的进程由 mem_watchdog 处理），只会让内存一直偏紧时所有会话停工。
-      会话里前台等过了 Bash 工具的超时，命令会自动转到后台接着等，不会丢。改这两个数要同步改 bash_pitfall_guard 规则 11 的提示。
+      只数不挤的时间：把挤着的也算进去，等过 90 秒的在位子一空时就全算等满了，不看先后也不看内存；每挤一次又重新等满 90 秒也不行，
+      内存一直警告时每个空位都要白放一阵。两段加起来不超过两个上限里大的那个。
+      90 秒要的只是错峰，调大换不来更多保护（放行后涨不涨它看不见，真失控的进程由 mem_watchdog 处理），只会让内存一直偏紧时所有会话停工。
+      会话里前台等过了 Bash 工具的超时，命令会自动转到后台接着等，不会丢。改 RUNNING_MAX 或这两个上限，要同步改
+      bash_pitfall_guard 规则 11 的提示和 worker-run 的 SKILL.md。
 
   工作机（同目录 worker_run.py）：能去的命令同时也去那边排，谁先轮到就在谁那里跑，日志和退出码照常从这里出来。
     · 哪些能去：公认的测试 / 检查自动去（判定在 worker_route.py），其余要加 --anywhere；部署门、要读标准输入的只在本机。
@@ -121,8 +124,7 @@ PRESSURE_CRITICAL = 4
 DEFAULT_FAIL_EXIT = 75
 PROBE_TIMEOUT_SEC = 5
 CPU_SAMPLE_SEC = 0.5
-RELAXED_MAX, BIG_MAX = 3, 5         # 见文件头「本机同时跑几个」
-BIG_AFTER_SEC = 60
+RUNNING_MAX = 5                     # 见文件头「本机同时跑几个」
 SERVICE_AFTER_SEC = 2 * 3600        # 跑了这么久的多半是常驻服务，不再算
 
 
@@ -213,15 +215,22 @@ def read_readings() -> Readings:
 
 
 def cpu_ticks() -> Optional[tuple[int, int]]:
-    """开机以来所有核的 (忙, 总) 计数；读不到返回 None。macOS 没有对应的 sysctl，直接问内核。"""
-    host_cpu_load_info, states = 3, 4       # 依次是 user / system / idle / nice
-    ticks, count = (ctypes.c_uint32 * states)(), ctypes.c_uint32(states)
+    """开机以来所有核的 (忙, 总) 计数；读不到返回 None。macOS 没有对应的 sysctl，直接问内核。
+    逐核问了自己加，不用现成的合计（host_statistics）：那个查得勤了会给一秒内的旧值，几个会话赶在一起查时，隔半秒读到的是同一份。"""
+    cpu_load_info, states, idle = 2, 4, 2       # 每个核四个数，依次是 user / system / idle / nice
+    cores, size, ticks = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.POINTER(ctypes.c_uint32)()
     try:
         libc = ctypes.CDLL(None)
-        failed = libc.host_statistics(libc.mach_host_self(), host_cpu_load_info, ctypes.byref(ticks), ctypes.byref(count))
+        failed = libc.host_processor_info(libc.mach_host_self(), cpu_load_info,
+                                          ctypes.byref(cores), ctypes.byref(ticks), ctypes.byref(size))
     except (OSError, AttributeError):
         return None
-    return None if failed else (sum(ticks) - ticks[2], sum(ticks))
+    if failed:
+        return None
+    counts = ticks[:size.value]
+    this_task = ctypes.c_uint32.in_dll(libc, "mach_task_self_")
+    libc.vm_deallocate(this_task, ticks, ctypes.c_size_t(size.value * ctypes.sizeof(ctypes.c_uint32)))      # 每问一次内核就新分一页，要还
+    return sum(counts) - sum(counts[idle::states]), sum(counts)
 
 
 def read_cpu_pct() -> Optional[float]:
@@ -444,12 +453,9 @@ def running_here(directory: Path) -> list[Running]:
 
 def crowd_refusal(running: list[Running]) -> Optional[str]:
     """None = 还能再放一个；否则是先不放的原因。"""
-    big_count = sum(task.seconds >= BIG_AFTER_SEC for task in running)
-    has_fresh = big_count < len(running)
-    if len(running) < RELAXED_MAX or not (has_fresh or big_count >= BIG_MAX):
+    if len(running) < RUNNING_MAX:
         return None
-    wait_on = "跑完一个再放" if big_count >= BIG_MAX else f"新的一次只放一个，等刚起的那个跑完或跑满 {BIG_AFTER_SEC}s"
-    return f"本机已经有 {len(running)} 个在跑（{'、'.join(task.label for task in running)}），{wait_on}"
+    return f"本机已经有 {len(running)} 个在跑（{'、'.join(task.label for task in running)}），跑完一个再放"
 
 
 def count_ahead(queue: Path, mine: Path, running: list[Running]) -> int:
@@ -487,6 +493,7 @@ def wait_for_admission(*, label: str, wait_max: float, crowd_wait_max: float, co
     lock_fd = os.open(directory / "admit.lock", os.O_RDWR | os.O_CREAT, 0o644)
     ticket = Ticket(directory / "admit-queue", "adhoc", label, os.getpid(), command, inside=inside)
     last_report = None
+    waited = crowded_sec = 0.0                  # 排了多久；其中多久是因为太挤（两次看之间的整段，都按后一次看到的算）
     try:
         while True:
             job = bid.poll() if bid else None
@@ -494,7 +501,9 @@ def wait_for_admission(*, label: str, wait_max: float, crowd_wait_max: float, co
                 return job, None
             running = running_here(directory)
             is_crowded = not inside and crowd_refusal(running) is not None
-            waited, patience = age_of(ticket.path), crowd_wait_max if is_crowded else wait_max
+            waited, before = age_of(ticket.path), waited
+            crowded_sec += (waited - before) * is_crowded
+            patience = crowd_wait_max if is_crowded else max(wait_max, min(crowded_sec + wait_max, crowd_wait_max))
             has_expired = waited >= patience
             ahead = count_ahead(directory / "admit-queue", ticket.path, running)
             wait_on = f"前面还有 {ahead} 个在等放行"
