@@ -9,8 +9,7 @@
 #   admit 的锁 fd 改成可继承且 exec 前不关 →「第一个还在跑时后来的就能放行」红；seconds_until_settled 恒返回 0 → 各条「隔开」红；
 #   去掉 ahead == 0 →「先来的先放行」红；去掉危急分支 →「危急级等满不放行」红；去掉 has_expired 的插队 →「等满的不必排到最前」红；
 #   cmd_admit 不看 HEAVY_SLOT_HELD →「已在槽内」红；admit 的默认等待上限 / 默认间隔改成别的数 →「默认值」两条红；
-#   collect_status 的 held 恒真 / queue 倒序 / memory_refusal 恒 None / holder_alive 恒真 →「status --json」各条红；
-#   cpu_ticks 改回问合计的 host_statistics →「次次是新读数」红；少加一个核、空闲取错格、忙闲对调 →「对得上系统的合计」红（第 11 节，只在 macOS 上测）。
+#   collect_status 的 held 恒真 / queue 倒序 / memory_refusal 恒 None / holder_alive 恒真 →「status --json」各条红。
 # 除了第 11 节，读数全走 HEAVY_SLOT_FAKE_FILE，不看本机真实内存；槽目录在临时目录，不碰 ~/.cache/heavy-slot。
 #
 # 时序纪律（机器忙的时候起一个 python 就可能要好几秒，靠 sleep 余量成立的断言会偶发假红）：

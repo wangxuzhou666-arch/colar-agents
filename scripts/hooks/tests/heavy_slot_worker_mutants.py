@@ -5,11 +5,13 @@
 跑法：python3 scripts/hooks/tests/heavy_slot_worker_mutants.py [-j 并行数] [名字里的关键字]
 每条要跑一遍整份测试（几十秒）。并行数默认 2，别在本机往上加；人多手杂的时候派去工作机跑：
   python3 scripts/worker_run.py run --mem 6G -- python3 scripts/hooks/tests/heavy_slot_worker_mutants.py -j 12
+名字里带「CPU 计数」的只能在 Mac 上验，别处自动跳过：改了 cpu_ticks 就在本机带这个关键字跑一次。
 改坏的是临时目录里的副本。退出码：有变异没转红、转红的不是预期用例、或原样副本不绿 → 1。
 没清单可跟的旧变异（槽的排队、内存判据）记在 test_heavy_slot.sh 文件头。
 """
 import argparse
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -32,6 +34,7 @@ class Mutant(NamedTuple):
     new: str
     expected_red: str       # 用例标签里的片段
     tests: str = WORKER_TESTS
+    only_on: str = ""       # 对应的用例只在这个系统上跑
 
 
 MUTANTS = [
@@ -265,6 +268,13 @@ MUTANTS = [
     Mutant("--wait-max 只管平时", SLOT, '"crowd_wait_max": wait_max}\n', '"crowd_wait_max": 5}\n', "--wait-max 写了就按它", SLOT_TESTS),
     Mutant("命令一退出就让出位子", SLOT, "os.set_inheritable(place.fd, True)", "os.set_inheritable(place.fd, False)", "它留下的子进程还占着位子", SLOT_TESTS),
     Mutant("status 不列在跑的", SLOT, "[task._asdict() for task in running_here(directory)]", "[]", "列出本机在跑的", SLOT_TESTS),
+    # 问内核要 CPU 计数
+    Mutant("CPU 计数改回问合计", SLOT, "    counts = ticks[:size.value]\n",
+           "    counts, four = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)\n"
+           "    libc.host_statistics(libc.mach_host_self(), 3, ctypes.byref(counts), ctypes.byref(four))\n",
+           "次次是新读数", SLOT_TESTS, "Darwin"),
+    Mutant("CPU 计数少加一个核", SLOT, "counts = ticks[:size.value]", "counts = ticks[states:size.value]", "对得上系统的合计", SLOT_TESTS, "Darwin"),
+    Mutant("CPU 计数空闲取错格", SLOT, "cpu_load_info, states, idle = 2, 4, 2 ", "cpu_load_info, states, idle = 2, 4, 3 ", "对得上系统的合计", SLOT_TESTS, "Darwin"),
 ]
 
 
@@ -293,7 +303,8 @@ def main() -> int:
     parser.add_argument("-j", type=int, default=2, dest="jobs")
     parser.add_argument("keyword", nargs="?", default="")
     args = parser.parse_args()
-    selected = [None, None, *(mutant for mutant in MUTANTS if args.keyword in mutant.name)]
+    named = [mutant for mutant in MUTANTS if args.keyword in mutant.name]
+    selected = [None, None, *(mutant for mutant in named if mutant.only_on in ("", platform.system()))]
     tests = [WORKER_TESTS, SLOT_TESTS, *(mutant.tests for mutant in selected[2:])]
     problems = 0
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -302,7 +313,7 @@ def main() -> int:
             problems += not is_expected
             labels = "；".join(label[:40] for label in red[:4]) + (f" 等 {len(red)} 条" if len(red) > 4 else "")
             print(f"{'符合' if is_expected else '不符合!'}  {mutant.name if mutant else '原样副本'} → {labels or '全绿'}", flush=True)
-    print(f"{len(selected) - 2} 条变异，{problems} 处不符合预期")
+    print(f"{len(selected) - 2} 条变异，{problems} 处不符合预期，{len(named) + 2 - len(selected)} 条这台机器上验不了，跳过")
     return 1 if problems else 0
 
 

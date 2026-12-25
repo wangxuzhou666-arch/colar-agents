@@ -28,8 +28,8 @@
     · 内存判据是同一个 memory_refusal；另外两次放行至少隔 HEAVY_ADMIT_SETTLE 秒，让上一个被放行的命令先把内存占用显出来——
       否则内存缓下来的那一刻，所有等待者看到的都是同一份「正常」读数，会一拥而上。
     · 本机同时跑几个：放行的命令在 running/ 下占一个位子（机制同排队的票，fd 可继承，命令和它的子进程都退出了才让出来），
-      占着槽的那个也算。到了 RUNNING_MAX 个就等跑完一个。新的一个一个放、CPU 满了就少放、上限压到 4 个，这几种拿真实的命令记录推演过，
-      都是排队更久；只要 5 个一起跑时机器没有互相拖垮，全部跑完也更晚。5 个在跑时内存老报警，先把 HEAVY_ADMIT_SETTLE 调大，再考虑压这个数。
+      占着槽的那个也算。到了 RUNNING_MAX 个就等跑完一个。不用「新的一个一个放」「CPU 满了就少放」「压到 4 个」：排队都更久，
+      5 个一起跑没有互相拖垮的话，全部跑完也更晚。5 个在跑时内存老报警，先把 HEAVY_ADMIT_SETTLE 调大，再考虑压这个数。
       run / acquire / deploy 不等位子：槽本身已经保证它们只有一个。
     · 等待者在 admit-queue/ 下各有一张票，谁先走见 count_ahead。「判定 + 记下放行时刻 + 占位子」由 admit.lock 串行化；
       这把锁和等待的票 fd 都不可继承——被包命令一旦带着这把锁，放行口就退化成又一个独占槽。
@@ -493,7 +493,7 @@ def wait_for_admission(*, label: str, wait_max: float, crowd_wait_max: float, co
     lock_fd = os.open(directory / "admit.lock", os.O_RDWR | os.O_CREAT, 0o644)
     ticket = Ticket(directory / "admit-queue", "adhoc", label, os.getpid(), command, inside=inside)
     last_report = None
-    waited = crowded_sec = 0.0                  # 排了多久；其中多久是因为太挤
+    waited = crowded_sec = 0.0                  # 排了多久；其中多久是因为太挤（两次看之间的整段，都按后一次看到的算）
     try:
         while True:
             job = bid.poll() if bid else None
