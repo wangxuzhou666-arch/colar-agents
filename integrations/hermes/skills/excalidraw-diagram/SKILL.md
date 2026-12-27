@@ -41,17 +41,21 @@ source: session-derived (2026-12-16)
 
 ```bash
 D=<产物目录>; N=<文件名>
-npx -y @excalidraw/cli mermaid "$D/$N.mmd" --style clean --out "$D/$N.excalidraw"
-npx -y @excalidraw/cli check "$D/$N.excalidraw"
+npx -y @excalidraw/cli@1.4.0 mermaid "$D/$N.mmd" --style clean --out "$D/$N.excalidraw"
+npx -y @excalidraw/cli@1.4.0 check "$D/$N.excalidraw"
 ```
 
 check 有 issue 就按它的 `message` 改 `.mmd` 重跑，直到 `"total": 0`。最多三轮，还不行就带着问题交付，在回复里说明。
 
+版本钉在 1.4.0：这几条命令和下面坑表里的尺寸都是在这版上验的。要升级就改这三处版本号，再拿一张旧图重跑一遍。
+
 ### Step 4 — 出 PNG，看一次
 
 ```bash
-npx -y @excalidraw/cli mermaid "$D/$N.mmd" --style clean --scale 2 --theme light --out "$D/$N.png"
+npx -y @excalidraw/cli@1.4.0 render "$D/$N.excalidraw" --scale 2 --theme light --out "$D/$N.png"
 ```
+
+从检查过的 `.excalidraw` 出图，不从 `.mmd` 再渲染一遍：手动拖改过场景之后，重跑这一条，PNG 就跟上了。
 
 Read 这张 PNG 看一次，查三样：断词、线交叉、文字溢出。断词就缩短标签重跑；线交叉先试一次调整结构，不行就在交付时说明可以手拖。
 
@@ -59,7 +63,7 @@ Read 这张 PNG 看一次，查三样：断词、线交叉、文字溢出。断�
 
 - `open "$D/$N.png"`
 - 回复列出三件产物的完整路径（`.mmd` 源稿、`.excalidraw` 可编辑场景、`.png`），加一句结论
-- 告诉 Colar 怎么改：把 `.excalidraw` 拖进 excalidraw.com。本机没装 VS Code 的 Excalidraw 扩展（2026-12-16 查过）
+- 告诉 Colar 怎么改：把 `.excalidraw` 拖进 excalidraw.com，改完存回原文件，再跑一次 Step 4 更新 PNG。本机没装 VS Code 的 Excalidraw 扩展（2026-12-16 查过）
 
 ## Pitfalls
 
@@ -80,9 +84,7 @@ Read 这张 PNG 看一次，查三样：断词、线交叉、文字溢出。断�
 
 ## Why This Skill Exists
 
-2026-12-16，Colar 删掉了 archify，原因是它出的图形态不是他想要的。之后用 `/search` 在 GitHub 找了 20 个画图工具做成候选卡，他问 Excalidraw 能不能让 AI 出图。我用 `/search` skill 自己的流程画样张，改了三轮才让 check 零问题，坑都记在上面。手绘和 clean 两版对比后，Colar 选了 clean，并拍板用 SOUL 规则加本 skill 两层固化。
-
-选这条路的原因：布局交给 Mermaid 的排版，AI 只写文字，出图稳定；产物是可编辑的 `.excalidraw`，不是一次性图片；本地跑，免费，不用账号。代价是摆位不能精细控制。
+布局交给 Mermaid 的排版，AI 只写文字，出图稳定；产物是可编辑的 `.excalidraw`，不是一次性图片；本地跑，免费，不用账号。代价是摆位不能精细控制。
 
 ## Related
 
