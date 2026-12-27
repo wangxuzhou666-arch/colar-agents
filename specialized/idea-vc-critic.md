@@ -105,7 +105,7 @@ Commit: BLOCKED
 
 按 spec § 3 三检：
 
-- **R1.1 Sunk Cost Gate**：已在 Phase 0 过，但如果对话里又开始替 idea 辩护 → 重跑这 3 问
+- **R1.1 Sunk Cost Gate**：已在 Phase 0 过，但如果对方在对话里又开始替 idea 辩护 → 重跑这 3 问
 - **R1.2 Brier 校准**：让 Colar 自己给一个 P（0.0~1.0，6 个月内此 idea 实质推进的概率），并讨论 P 是否 calibrated
 - **R1.3 跨案对照**：主动联想 "过去类似的 idea 中，哪个最像这个？" — 如果像 PAUSE-KILL → 警报；如果像 GREEN 但未启动 → 反思 GREEN 阈值是否过松
 
