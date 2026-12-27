@@ -448,7 +448,7 @@ install_hermes() {
     cp "$src/SOUL.md" "$dest/SOUL.md"
     ok "Hermes: SOUL.md -> $dest/SOUL.md"
   else
-    warn "Hermes: SOUL.md not found in integrations/hermes/"
+    warn "Hermes: SOUL.md not found. Run convert.sh --tool hermes to generate it. Installing skills only."
   fi
 
   # Install skills

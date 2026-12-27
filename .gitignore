@@ -111,6 +111,7 @@ integrations/opencode/agents/
 integrations/cursor/rules/
 integrations/aider/CONVENTIONS.md
 integrations/windsurf/.windsurfrules
+integrations/hermes/SOUL.md
 integrations/openclaw/*
 integrations/qwen/agents/
 !integrations/openclaw/README.md
