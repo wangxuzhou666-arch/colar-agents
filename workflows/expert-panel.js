@@ -52,7 +52,7 @@ experts: [{role?, agentType?, lens}] —— 每个元素必须有 lens，且 rol
 【返回值与收尾 —— 跑完必做，别把结果留在 chat 里】
 返回对象顶层带 star：一份 STAR 结构的呈现层（situation/task/action + headline/scorecard/
 confidence/mustFix/contested/shouldFix/keepAsIs/order/pattern），已按主题聚类、已把仓内黑话
-翻成人话，直接渲染即可，不要再自己从 perExpert 重新组织一遍。
+翻成人话并给行业术语补了解释，直接渲染即可，不要再自己从 perExpert 重新组织一遍。
 agreements/tensions/decision/killed 仍在 synthesis 里，是机制产物（证据门控 + 张力保留），
 star 与它们同源但重排；两者若矛盾以证据为准，别留两个版本的答案。
 
@@ -447,7 +447,7 @@ const CRITIC_SCHEMA = {
 //   ① 按专家分栏 ⟹ 同一个毛病散在 5 个地方，读者要自己做 join；
 //   ② 满篇仓内黑话（fail-closed / 锚点 / 契约门 / tripwire），术语密度高于信息密度；
 //   ③ 决策所需的"要不要现在动手"埋在论证里，得读完全文才能排序。
-// star 逐条对治：按主题聚类（不按专家）、强制翻译黑话、按动手紧迫度分桶。
+// star 逐条对治：按主题聚类（不按专家）、翻掉仓内黑话且行业术语限量带解释、按动手紧迫度分桶。
 const STAR_SCHEMA = {
   type: 'object',
   required: ['situation', 'task', 'action', 'headline', 'confidence', 'mustFix', 'shouldFix', 'order'],
@@ -474,7 +474,7 @@ const STAR_SCHEMA = {
       items: {
         type: 'object', required: ['problem', 'hurt', 'fix'],
         properties: {
-          problem: { type: 'string', description: '问题是什么，人话，一句话讲完' },
+          problem: { type: 'string', description: '问题是什么，先用白话一句话讲完；涉及行业通用概念时，句末标术语中英文名' },
           hurt: { type: 'string', description: '**会怎么疼** —— 具体后果，不是抽象风险。有实测数字就带上' },
           fix: { type: 'string', description: '怎么修，给到能直接动手的粒度' },
         },
@@ -1045,7 +1045,7 @@ ${VOTES === 1 ? `7. 本次 verifyVotes=1（基础档${CHEAP_VERIFY ? '，且首�
 
 读者是**懂技术但不熟这个仓**的决策者。他要的是"该不该动手、先动哪个"，不是论证过程。
 
-1. **语言**：禁止仓内黑话与英文术语裸奔。「fail-closed」写成"出错就直接拦住不放行"，「锚点孤本」写成"回滚用的存档只有一份"，「契约门」写成"上线前的自动检查"。术语是给同事看的，这份是给拍板的人看的。
+1. **语言**（star 的每个字段都照这条写）：先用白话讲清，再给术语名。仓内自造词只写白话：「锚点孤本」写成"回滚用的存档只有一份"，「契约门」写成"上线前的自动检查"。行业通用术语先写机制，紧跟中英文名，如"出错就直接拦住不放行，这叫失败时关闭（fail-closed）"；不许只甩术语不解释，同一术语只在首次出现时解释。全篇新术语不超过 5 个，先给最关键的；超出的只写白话，不标名字。不许因此砍掉 finding，也不许让术语密度高过信息密度。
 2. **shouldFix 必须按主题聚类，严禁按专家分栏。** 同一个毛病被 5 个专家从不同角度各报一次，读者要自己做 join —— 这是可读性的头号杀手。先看这批 finding 有哪些**共同形状**（如"检查机制本身没被检查"/"注释和代码对不上"/"一件事有多份实现"），再往里塞条目。
 3. **来源映射不许串桶**：mustFix 只取 KEPT；contested 只取 CONTESTED / UNVERIFIABLE；REFUTED 一条都不许出现在 star 的任何字段里。
 3b. **checkPolicy=TRIAGED / GATED 且 decisionImpact=DECISIVE 的 claim 必须进 contested**，whyDisputed 写"没验证过——本次验证预算按优先级分配时排在名额外"，read 里给出你的倾向。它们既不是 KEPT 也不是 CONTESTED，若不显式安排就会从 star 里**整条消失** —— 而"能翻转决策却没人查过"恰恰是读者最需要知道的一类。宁可让 contested 长一点，也不能静默丢。
