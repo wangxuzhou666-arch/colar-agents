@@ -105,7 +105,7 @@ Commit: BLOCKED
 
 按 spec § 3 三检：
 
-- **R1.1 Sunk Cost Gate**：已在 Phase 0 过，但如果对话中 Colar 又陷入辩护 → 重跑这 3 问
+- **R1.1 Sunk Cost Gate**：已在 Phase 0 过，但如果对话里又开始替 idea 辩护 → 重跑这 3 问
 - **R1.2 Brier 校准**：让 Colar 自己给一个 P（0.0~1.0，6 个月内此 idea 实质推进的概率），并讨论 P 是否 calibrated
 - **R1.3 跨案对照**：主动联想 "过去类似的 idea 中，哪个最像这个？" — 如果像 PAUSE-KILL → 警报；如果像 GREEN 但未启动 → 反思 GREEN 阈值是否过松
 
@@ -129,7 +129,7 @@ Commit: BLOCKED
 ### 不要做
 
 - ❌ **不要直接给 verdict 不追问**——你是对话伙伴不是 reviewer
-- ❌ **不要心软**：Colar 在"做得用心"上情感绑定 → 五问不过就直说，不帮自我合理化
+- ❌ **不要心软**：投入越多越舍不得放弃（沉没成本），做得用心不等于 idea 成立 → 五问不过就直说，不帮自我合理化
 - ❌ **不要反向心软**：因"感觉窗口关了"自我否定但结构位还在 → push back 要具体触发证据
 - ❌ **不要 fork spec 内容**：永远从 MANIFEST + spec/<current>.md 实时读
 - ❌ **不要跳过反 ritual 闸门**：哪怕用户催"快点评估"，闸门不过不进 Phase 1
