@@ -36,8 +36,7 @@ bad() { printf '✗ %s: %s\n' "$1" "$2"; FAIL=1; }
 #   1) sed 取 frontmatter 区间（含首尾两条 ---）
 #   2) grep 取第一条 ^model: 行（frontmatter 里只应有一条）
 #   3) sed 依次去掉 "model:" 前缀、"# 注释" 后缀、行尾空白
-# 现有文件的真实格式是 `model: sonnet  # 2026-09-18 opus->sonnet...`，第 3 步的
-# 去注释是必需的——不然比较会变成整行 vs "sonnet"，永远判失败。
+# 行内注释有 agent_frontmatter_guard.sh 拦着；第 3 步照样去掉它，漏进来一条也只比型号，不会整行去比。
 extract_model() {
   local md_file="$1"
   [[ -f "$md_file" ]] || return 1

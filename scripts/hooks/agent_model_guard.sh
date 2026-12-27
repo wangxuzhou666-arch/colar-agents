@@ -40,7 +40,7 @@
 #
 # 两个工具都不看发起方：子 agent 里发起的调用 stdin 会带 agent_id，同样适用。
 #
-# 实测依据 · Agent（Claude Code 2.1.340，2026-12-19）：
+# 实测依据 · Agent（Claude Code 2.1.340）：
 #   - stdin 字段同 subagent_context_cap.sh 头注释的探针实测（session_id · transcript_path · cwd · agent_id? ·
 #     hook_event_name · tool_name · tool_input · tool_use_id 等）。Agent 这半边只依赖 tool_name ·
 #     tool_input.subagent_type · tool_input.model；Workflow 那半边另外要 cwd。
@@ -56,15 +56,15 @@
 #     由此确认：matcher Agent 命中、stdin 的 tool_name 就是 Agent、subagent 里发起的调用也过本 hook、
 #     改 settings.json 后当前会话不用重启就生效。
 #
-# 实测依据 · Workflow（Claude Code 2.1.354，2026-12-21）：
+# 实测依据 · Workflow（Claude Code 2.1.354）：
 #   - tool_input 形状（本机 transcript 里的 24 次调用）：{script} 13 · {script, args} 4 · {name, args} 4 ·
 #     {scriptPath, resumeFromRunId} 3。
 #   - name 的查找顺序照官方文档（code.claude.com/docs/en/workflows）。script 和 name 同时给时谁生效，文档没写，所以两份都查。
 #   - 切词拿 1184 份真实 .js 和 acorn 对过，正则、字符串、标识符的位置零差异（/ 是正则还是除号最容易判错）。
 #   - 机器空闲时，73KB 脚本约 70ms/次，含 python 启动；同一个变量有条件地重新赋值 42 次，约 40ms。
-#   - 求值拿随机生成的 1.2 万份脚本和 node 真跑的结果对过：没有别名改写时零漏拦（2026-12-22）。
-#   - 语句切分（函数能不能走到末尾）在 1500 份真实 .js 的 3.4 万个函数体上零崩溃、零错位（2026-12-22）。
-#   - 2026-12-22 接线（matcher 改成 Agent|Workflow）后做了 live 探针：不写 model 的 agent() 被拦，点名到行，
+#   - 求值拿随机生成的 1.2 万份脚本和 node 真跑的结果对过：没有别名改写时零漏拦。
+#   - 语句切分（函数能不能走到末尾）在 1500 份真实 .js 的 3.4 万个函数体上零崩溃、零错位。
+#   - 接线（matcher 写 Agent|Workflow）后做了 live 探针：不写 model 的 agent() 被拦，点名到行，
 #     stderr 原样回到模型；补上 model 后同款脚本放行并跑完。由此确认 stdin 的 tool_name 就是 Workflow。
 #
 # 已知边界：

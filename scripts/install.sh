@@ -297,11 +297,11 @@ interactive_select() {
 # Installers
 # ---------------------------------------------------------------------------
 
-# Symlink a master file into place. Skip it when the target already is that file: under a
-# directory-level symlink back to this repo, `ln -sf` would delete the master and leave a
-# link to itself.
+# Symlink a master file into place, unless the directory it goes into is itself a symlink. Such a
+# directory is already deployed as a whole, and `ln -sf` through it would replace the masters it
+# points at, in this checkout or another one.
 link_master() {
-  [[ "$1" -ef "$2" ]] || ln -sf "$1" "$2"
+  [[ -L "$(dirname "$2")" ]] || ln -sf "$1" "$2"
 }
 
 install_claude_code() {

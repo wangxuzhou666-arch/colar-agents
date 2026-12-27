@@ -19,7 +19,7 @@
 #
 # 跑法：bash scripts/hooks/tests/test_agent_model_guard.sh（要 bash ≥ 5）
 # 变异验证：把 agent_model_guard.sh 和两个 .py 一起拷到别处，改坏一条，GUARD=<副本里的 .sh> bash 本脚本 →
-#   对应用例必须转红，否则该用例没有判别力。2026-12-21 已验 128 个变异全部被杀：
+#   对应用例必须转红，否则该用例没有判别力。已验 128 个变异，全部被杀：
 #   共用：免检集合逐个删掉五类（5 个）· 加 Plan · 任何非零码都拦 · 透传判定器原码 · 判定器的 stderr 漏出来 ·
 #     不固定 UTF-8 输出 · 删掉每一道形状检查和每一个 except · except 收窄成 JSONDecodeError · 不看 tool_name · 子 agent 发起的放行 ·
 #     文案丢了改法 / 行号 / 出处
@@ -30,13 +30,14 @@
 #   作用域：形参 · 解构与别名 · 剩余参数 · 默认值 · for / for await · 遮挡取最外层 · 没给初值
 #   求值：三元 / 逻辑只看一支 · 展开 · 简写 / 引号 / 算出来的键 · 先后覆盖 · opts.model = … 的三个条件 · 函数返回值 ·
 #     Object.assign / freeze · 属性与下标 · undefined / null / 空白算写了
-#     （2026-12-22 换成不动点求值后，求值部分另做了 79 个变异：77 个被杀，剩下 2 个不改变判定 —— solved 只管速度，
+#     （求值用不动点算法，另做了 79 个变异：77 个被杀，剩下 2 个不改变判定 —— solved 只管速度，
 #     to_fixpoint 里的 known | 只是兜底。下面这行「语句」和自引用、|| ?? 跳过空值、按支判定、数组元素都在这 79 个里）
 #   语句：if 缺 else · switch 的 default / 贯穿 / break · 循环有没有尽头 · try / catch / finally · 带标签的 break · 死代码
 #   判定：第几个参数 · agent( 与 x.agent( / 键名 / 方法名 / 同名局部变量 · 别名 · typeof · 免检 agentType 只要有一支算数
 #
 # 写法上的注意：判断退出码一律不走管道（管道后取 $? 既脆也会被 bash_pitfall_guard 拦）。
 set -u
+(( BASH_VERSINFO[0] >= 5 )) || { echo "要 bash 5 以上，现在是 ${BASH_VERSION}：老版本没有 EPOCHREALTIME，T 组会测出 0 毫秒，空转通过"; exit 1; }
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GUARD=${GUARD:-$HERE/../agent_model_guard.sh}

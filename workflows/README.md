@@ -8,7 +8,7 @@ Workflow 脚本的单一真相源。部署是**目录级**软链：`~/.claude/wo
 
 ⚠️ 不要对单个文件跑 `ln -sf <本目录>/<name>.js ~/.claude/workflows/<name>.js`：目标路径会穿过目录软链落回本目录，
 `ln -sf` 先删掉 master，再在原位建一个指向自己的链接 —— exit 0、不报错，文件从此读不出来。
-`scripts/install.sh` 遇到已经指回本目录的文件会跳过，不会踩这个坑。
+`scripts/install.sh` 看到这个目录本身是软链就不往里写，不会踩这个坑。
 
 - `expert-panel.js` — 多专家并发 fan-out + 证据门控 + 对抗验证 + 保留异见合成。
   args 契约见脚本头注释 + memory `feedback_expert_panel_args_contract.md`。
