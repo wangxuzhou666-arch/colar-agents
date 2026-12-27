@@ -182,10 +182,10 @@ The opus row was re-run rather than read off the 2026-08-04 table below, because
 senior-developer sat at 3/4 — comparing against a stale number would have
 charged that drift to the model swap.
 
-`engineering-senior-developer.md` is now `model: sonnet`. Everything else stays
-on opus; the judgement-layer agents (code-reviewer, applied-ai, agent-infra) were
-deliberately left alone — cheaper judgement means a looser verification gate,
-which is a bad trade at any price.
+`engineering-senior-developer.md` moved to `model: sonnet` here and went back to
+opus on 2026-12-19 (see Field notes). Everything else stays on opus; the judgement-layer agents
+(code-reviewer, applied-ai, agent-infra) were deliberately left alone — cheaper
+judgement means a looser verification gate, which is a bad trade at any price.
 
 ### What this eval does NOT establish
 
@@ -210,6 +210,7 @@ a run of clean entries is as much evidence as a failure is. Date every entry.
 |---|---|---|
 | 2026-09-18 | Switched to sonnet. | — |
 | 2026-09-18 | First real task: wrote `scripts/verify_orchestration_setup.sh` (7 checks over settings.json, hook behaviour, frontmatter parsing, SOUL). Ran green; independently re-run by the main loop, same result. Volunteered that check 6 is structurally coupled to `run_judge()`'s name and brace layout, and that it fails loudly rather than passing silently if that changes. Also noticed the hook file was edited mid-task, read the diff, and confirmed it did not touch the path under test. Verified as sonnet-5 in the transcript. | Good — unprompted disclosure of its own limits is the behaviour a cheaper model is most likely to drop, and it did not. |
+| 2026-12-19 | Reverted to `model: opus`. The SOUL model-division rule (2026-11-14: implementation always runs on Opus) supersedes this cost trade; Colar confirmed the revert on 2026-12-19, after the new `scripts/hooks/agent_model_guard.sh` showed that 16 Senior Developer calls in the previous 30 days had silently run on sonnet through this frontmatter. A related observation, not a controlled comparison: a sonnet general-purpose run (7 commits in a research package) reported a mutation proof with 0 survivors; an opus review then found 3 natural surviving mutants and a test that pinned a silent record-loss bug as correct behaviour. | Revert — a rule change, not an eval result. |
 
 Reverting is one line of frontmatter. Track the behavioural side with
 `scripts/orchestration_audit.py`; the 2026-09-18 reading this was decided
