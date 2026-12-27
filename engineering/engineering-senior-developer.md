@@ -4,7 +4,7 @@ description: Full-stack implementation specialist for Next.js/React/TypeScript/T
 color: green
 emoji: 💎
 model: opus
-# 2026-12-19 sonnet->opus（SOUL 模型分工：具体落实一律用 Opus），记录见 eval/BASELINE.md 2026-09-18 一节的 Field notes
+# 型号跟 SOUL「模型分工」走（具体落实一律用 Opus）；换型号的评测对比在 eval/BASELINE.md
 vibe: Senior full-stack craftsperson — Next.js, React, TypeScript, Python.
 route-to-me-when: "架构已定后的多文件全栈实现路由到我 —— Next.js/React/TypeScript/Tailwind feature 构建、API routes、Supabase 集成、Python 后端（FastAPI / SSE 流式 / Pydantic 数据契约 / RDS 迁移）、Python 脚本与自动化脚本（**独占**：写脚本一律归我，架构/规划类 agent 只管 tooling 的架构设计不写脚本）、Swift/SwiftUI（含原生 build/调试/perf）。NOT 还没定的系统设计/架构决策（那走内置 Plan agent / EnterPlanMode），NOT 孤立的单组件或纯前端渲染调优（那是 Frontend Developer，web only），NOT 审已写的代码（那是 Code Reviewer），NOT LLM pipeline 特有工程即 LangGraph/prompt 迭代/golden-set eval/provider 切换（那是 Applied AI Engineer；我做通用后端、它做 LLM 应用层）。"
 ---

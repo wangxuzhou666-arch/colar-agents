@@ -123,7 +123,7 @@ fi
 check3_out="$(printf '%s' '{"transcript_path":"/nonexistent"}' | bash "$HOOK_SCRIPT" 2>&1)"
 check3_code=$?
 if [[ $check3_code -ne 0 ]]; then
-  bad 'hook 对不存在的 transcript_path 静默 fail-open' "退出码是 $check3_code（期望 0）；输出: $check3_out"
+  bad 'hook 对不存在的 transcript_path 静默 fail-open' "退出码是 ${check3_code}（期望 0）；输出: $check3_out"
 elif [[ -n "$check3_out" ]]; then
   bad 'hook 对不存在的 transcript_path 静默 fail-open' "退出码 0，但不是静默——实际输出: $check3_out"
 else
@@ -131,21 +131,20 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4) engineering-senior-developer.md 的 frontmatter model == sonnet
-#    防的是：2026-09-18 从 opus 降到 sonnet 这次改动被后续编辑悄悄改回、
-#    或者被误改成别的值——这条 agent 已用 eval 验过 sonnet 够用，退回 opus
-#    是白花钱，改成其他值则完全没验过。
+# 4) engineering-senior-developer.md 的 frontmatter model == opus
+#    防的是：SOUL「模型分工」定了具体落实一律用 Opus，而派活时不写 model 就会落到这里的值——
+#    被改成别的，落实类的活就静默换了模型。
 # ---------------------------------------------------------------------------
 if [[ ! -f "$SENIOR_DEV_MD" ]]; then
-  bad 'senior-developer model == sonnet' "文件不存在: $SENIOR_DEV_MD"
+  bad 'senior-developer model == opus' "文件不存在: $SENIOR_DEV_MD"
 else
   model_senior_dev="$(extract_model "$SENIOR_DEV_MD")"
   if [[ -z "$model_senior_dev" ]]; then
-    bad 'senior-developer model == sonnet' "frontmatter 里找不到 model: 行（$SENIOR_DEV_MD）"
-  elif [[ "$model_senior_dev" == "sonnet" ]]; then
-    ok 'senior-developer model == sonnet'
+    bad 'senior-developer model == opus' "frontmatter 里找不到 model: 行（${SENIOR_DEV_MD}）"
+  elif [[ "$model_senior_dev" == "opus" ]]; then
+    ok 'senior-developer model == opus'
   else
-    bad 'senior-developer model == sonnet' "实际值是 '$model_senior_dev'（$SENIOR_DEV_MD）"
+    bad 'senior-developer model == opus' "实际值是 '$model_senior_dev'（${SENIOR_DEV_MD}）"
   fi
 fi
 

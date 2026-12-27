@@ -297,6 +297,13 @@ interactive_select() {
 # Installers
 # ---------------------------------------------------------------------------
 
+# Symlink a master file into place. Skip it when the target already is that file: under a
+# directory-level symlink back to this repo, `ln -sf` would delete the master and leave a
+# link to itself.
+link_master() {
+  [[ "$1" -ef "$2" ]] || ln -sf "$1" "$2"
+}
+
 install_claude_code() {
   local dest="${HOME}/.claude/agents"
   local count=0
@@ -323,7 +330,7 @@ install_claude_code() {
   for f in "$REPO_ROOT"/commands/*.md; do
     [[ -f "$f" ]] || continue
     [[ "$(basename "$f")" == "README.md" ]] && continue
-    ln -sf "$f" "$cmd_dest/$(basename "$f")"
+    link_master "$f" "$cmd_dest/$(basename "$f")"
     (( cmd_count++ )) || true
   done
   ok "Claude Code: $cmd_count commands (symlinks) -> $cmd_dest"
@@ -333,7 +340,7 @@ install_claude_code() {
   mkdir -p "$wf_dest"
   for f in "$REPO_ROOT"/workflows/*.js; do
     [[ -f "$f" ]] || continue
-    ln -sf "$f" "$wf_dest/$(basename "$f")"
+    link_master "$f" "$wf_dest/$(basename "$f")"
     (( wf_count++ )) || true
   done
   ok "Claude Code: $wf_count workflows (symlinks) -> $wf_dest"

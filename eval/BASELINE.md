@@ -182,10 +182,10 @@ The opus row was re-run rather than read off the 2026-08-04 table below, because
 senior-developer sat at 3/4 — comparing against a stale number would have
 charged that drift to the model swap.
 
-`engineering-senior-developer.md` is now `model: sonnet`. Everything else stays
-on opus; the judgement-layer agents (code-reviewer, applied-ai, agent-infra) were
-deliberately left alone — cheaper judgement means a looser verification gate,
-which is a bad trade at any price.
+`engineering-senior-developer.md` is now `model: sonnet` (reverted on 2026-12-19,
+see Field notes). Everything else stays on opus; the judgement-layer agents
+(code-reviewer, applied-ai, agent-infra) were deliberately left alone — cheaper
+judgement means a looser verification gate, which is a bad trade at any price.
 
 ### What this eval does NOT establish
 
