@@ -45,3 +45,26 @@ def test_weekly_review():
               commits={"nodes": [{"commit": {"statusCheckRollup": None}}]}, reviewThreads={"nodes": []})
     assert set(findings(pr, datetime.now(timezone.utc), True)) == {
         "open over 14 days", "no check results", "missing evidence"}
+
+
+def test_rerun_must_cover_all_remote_gaps():
+    remote = dict(passed=90, failed=3, skipped=7)
+    retry = dict(passed=10, deselected=90)
+    assert gate.complete([remote, retry], 100, 10)
+    assert not gate.complete([remote, retry], 100, 0)
+    assert not gate.complete([remote, dict(passed=9, skipped=1)], 100, 10)
+    assert not gate.complete([remote, dict(passed=8)], 100, 10)
+    assert not gate.complete([remote, retry], 101, 10)
+    assert not gate.complete([retry], 100, 10)
+
+
+def test_weekly_ignores_placeholder_comments():
+    fields = "Scope Risk Carryover Change Reason Verification Review Exceptions Owner".split() + ["Negative test"]
+    body = "\n".join(f"- {field}: done" for field in fields)
+    pr = dict(mergedAt=None, createdAt="2000-01-01T00:00:00Z", author=None, isDraft=False,
+              commits={"nodes": [{"commit": {"statusCheckRollup": None}}]}, reviewThreads={"nodes": []})
+    for value in ("", "TODO", "<!-- pending -->", "-"):
+        pr["body"] = body.replace("- Review: done", "- Review: " + value)
+        assert "missing evidence" in set(findings(pr, datetime.now(timezone.utc), False))
+    pr["body"] = body
+    assert "missing evidence" not in set(findings(pr, datetime.now(timezone.utc), False))

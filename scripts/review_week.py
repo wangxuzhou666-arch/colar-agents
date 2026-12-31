@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import subprocess
 
 FIELDS = """number createdAt mergedAt isDraft author{login} body headRefOid
@@ -28,8 +29,12 @@ def findings(pr, now, required):
         yield "unresolved review"
     if (pr["author"] or {}).get("login") == "dependabot":
         return
-    if not pr["isDraft"] and any("- " + key + ":" not in (pr["body"] or "")
-                                 for key in ("Review", "Negative test", "Exceptions", "Owner")):
+    body = re.sub(r"<!--.*?-->", "", pr["body"] or "", flags=re.S)
+    fields = ("Scope", "Risk", "Carryover", "Change", "Reason", "Verification",
+              "Review", "Negative test", "Exceptions", "Owner")
+    values = [re.search(r"(?mi)^- " + re.escape(field) + r":[ \t]*(\S[^\r\n]*)", body)
+              for field in fields]
+    if not pr["isDraft"] and any(not m or m[1].strip().lower() in {"tbd", "todo", "-", "..."} for m in values):
         yield "missing evidence"
     if pr["mergedAt"] and not any((review["commit"] or {}).get("oid") == pr["headRefOid"]
                                   for review in pr["reviews"]["nodes"]):
