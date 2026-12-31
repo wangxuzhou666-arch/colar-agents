@@ -54,7 +54,7 @@
 ## 6. 依赖更新
 
 - Dependabot **每月**跑一次，每个生态的 minor + patch 合成一个 PR。
-- `.github/workflows/dependabot-automerge.yml` 给 minor / patch 开自动合并：必过检查绿了 GitHub 自动 squash 进 main，红了就留着等人看。
+- 只有 main 已要求 GitHub Actions 检查的仓才启用自动合并。只接收来自同仓 Dependabot 的已验证 minor / patch 更新。维护者有变、版本类型不明或没有必过检查时，留给人工审查。
 - major 更新、以及含 major 的分组，单独成 PR 由人审。
 - 样板：Agent2B 的 `.github/dependabot.yml` 与 `.github/workflows/dependabot-automerge.yml`（action 一律钉完整 commit SHA，后面注释版本号）。
 
@@ -72,7 +72,7 @@
 4. 按档位配 ruleset：`python3 scripts/github_repo_rules.py safety <owner/repo>`，B 档再加 `prci`。
 5. B 档：先合进一个在 `pull_request` 上跑的 CI，再把它的 job 名设成必过检查。
 
-## 9. 已知缺口
+## 9. 核对落实情况
 
-- A 档产品仓的门禁目前只在本机脚本里，GitHub 上没有必过检查。补法是本机全量门跑完发 commit status、ruleset 把它设成必过（`github_repo_rules.py tierA --local-checks`，见 `PR-LOOP.md` 第 5 节），先发标记、确认每个 PR 都带上之后再开必过；要不要另外在 GitHub Actions 上跑一个快速门，之后再定。
-- 本仓（colar-agents）的 CI 只有带 `paths` 过滤的 agent 校验，不能设成必过检查；在补上每个 PR 都跑的检查之前，按 C 档执行。
+- A 档按仓核对本机全量门和 GitHub 必过检查。只有每个 PR 都能回传的检查才能设为必过。按批验证的全量门核对批次提交，不能拿单个 PR 的结果代替。
+- 本仓按 B 档执行。`pr-loop` 在每个面向 main 的 PR 上跑，设为必过。agent 格式校验仍按路径触发，单独保留。
